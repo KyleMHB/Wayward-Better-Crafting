@@ -50,6 +50,16 @@ import type {
     ISelectionFailureDetails,
     ISelectionSlotIds,
 } from "./src/multiplayer/BetterCraftingProtocol";
+import { BETTER_CRAFTING_PROTOCOL_VERSION } from "./src/multiplayer/BetterCraftingProtocol";
+import { isProtectedSelectionAllowed } from "./src/multiplayer/protectionPolicy";
+import {
+    ServerCraftOperationStore,
+} from "./src/multiplayer/ServerCraftOperation";
+import type {
+    BetterCraftingActionFingerprint,
+    ICraftActionFingerprint,
+    IServerCraftOperation,
+} from "./src/multiplayer/ServerCraftOperation";
 
 type ActivationMode = "holdHotkeyToBypass" | "holdHotkeyToAccess";
 type ActivationHotkey = "Shift" | "Control" | "Alt";
@@ -87,26 +97,13 @@ interface IPendingVanillaBypass {
     baseItem?: Item;
 }
 
-interface IServerCraftPass {
-    actionType: ActionType.Craft | ActionType.Dismantle;
-    kind: ICraftApprovalResponse["kind"];
-    itemType: ItemType;
-    remaining: number;
-    requestId: number;
-    expiresAt: number;
-    targetItemIds?: Set<number>;
-}
-
 interface IVanillaCraftBypassPermitRequest {
+    protocolVersion?: string;
     requestId: number;
     itemType: ItemType;
     requiredItemIds: number[];
     consumedItemIds: number[];
     baseItemId?: number;
-}
-
-interface IServerVanillaCraftBypassPermit extends IVanillaCraftBypassPermitRequest {
-    expiresAt: number;
 }
 
 interface IVanillaCraftActionDetails {
@@ -150,26 +147,12 @@ interface IServerCraftBlockDiagnostics {
     requestId?: number;
     reason:
         | "noApprovalRequest"
-        | "approvalGrantedButPassMissing"
-        | "approvalGrantedButPassExpired"
-        | "approvalGrantedButPassMismatch"
-        | "bypassPermitMissing"
-        | "bypassPermitExpired"
-        | "bypassPermitMismatch"
+        | "operationMissing"
+        | "operationExpired"
+        | "operationMismatch"
         | "actionArgsUnserializable"
-        | "dismantlePassMissing";
-    pass?: {
-        kind: ICraftApprovalResponse["kind"];
-        requestId: number;
-        remaining: number;
-        expiresAt: number;
-        itemType: ItemType;
-    };
-    bypassPermit?: {
-        requestId: number;
-        expiresAt: number;
-        itemType: ItemType;
-    };
+        | "dismantleOperationMissing";
+    operation?: IServerCraftOperation;
     actionDetails?: IVanillaCraftActionDetails;
     argsSummary?: {
         itemType?: ItemType;
@@ -437,10 +420,8 @@ export default class BetterCrafting extends Mod {
     private nextMultiplayerRequestId = 1;
     private readonly pendingApprovals = new Map<number, IPendingApproval>();
     private readonly pendingVanillaBypasses = new Map<number, IPendingVanillaBypass>();
-    /** Server-side: tracks granted action passes per player (keyed by player ID). */
-    private readonly serverCraftPasses = new Map<number, IServerCraftPass>();
-    /** Server-side: tracks one-shot vanilla bypass craft permits per player. */
-    private readonly serverVanillaBypassPermits = new Map<number, IServerVanillaCraftBypassPermit>();
+    /** Server-side: exact, ordered action authorization per player. */
+    private readonly serverCraftOperations = new ServerCraftOperationStore();
     private readonly settingsOptionUnsubscribers: Array<() => void> = [];
 
     // ── Mod lifecycle ─────────────────────────────────────────────────────────
@@ -603,12 +584,36 @@ export default class BetterCrafting extends Mod {
         this.clearPendingApprovals();
         this.clearPendingVanillaBypasses("mod_unload");
         this.clearSettingsOptionSubscriptions();
-        this.serverCraftPasses.clear();
-        this.serverVanillaBypassPermits.clear();
+        this.serverCraftOperations.clear();
         this.panel?.hidePanel();
         this.panel?.destroyListeners();
         this.panel?.remove();
         this.panel = undefined;
+    }
+
+    @EventHandler(EventBus.PlayerManager, "preRemove")
+    public async onPlayerPreRemove(_host: unknown, player: Player): Promise<void> {
+        const key = this.getPlayerKey(player);
+        if (key !== undefined) {
+            this.serverCraftOperations.clearPlayer(key);
+        }
+        if (player === localPlayer) {
+            this.abortBulkCraft("player_replacement");
+            this.clearPendingApprovals();
+            this.clearPendingVanillaBypasses("player_replacement");
+            this.panel?.hidePanel();
+            this.panel?.destroyListeners();
+            this.panel?.remove();
+            this.panel = undefined;
+        }
+    }
+
+    @EventHandler(EventBus.PlayerManager, "leave")
+    public async onPlayerLeave(_host: unknown, player: Player): Promise<void> {
+        const key = this.getPlayerKey(player);
+        if (key !== undefined) {
+            this.serverCraftOperations.clearPlayer(key);
+        }
     }
 
     private get settings(): IBetterCraftingGlobalData {
@@ -892,6 +897,12 @@ export default class BetterCrafting extends Mod {
 
         this.pendingApprovals.delete(approval.requestId);
         clearTimeout(pending.timeout);
+        if (approval.protocolVersion !== BETTER_CRAFTING_PROTOCOL_VERSION) {
+            this.pendingVanillaBypasses.delete(approval.requestId);
+            this.showMultiplayerMessage("Better Crafting 1.8.0 must be installed on the server and every client.");
+            pending.resolve(false);
+            return;
+        }
         this.debugLog(`Received approval ${approval.requestId}: ${approval.approved ? "approved" : "rejected"}.`);
         if (approval.selectionFailure) {
             this.debugLog(`Approval ${approval.requestId} failure details:`, approval.selectionFailure);
@@ -934,7 +945,7 @@ export default class BetterCrafting extends Mod {
     private sendApproval(to: any, approval: ICraftApprovalResponse): void {
         this.debugLog(`Sending approval ${approval.requestId}: ${approval.approved ? "approved" : "rejected"}.`, approval);
         const packet = new BetterCraftingApprovalPacket();
-        packet.approval = approval;
+        packet.approval = { ...approval, protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION };
         packet.sendTo(to);
     }
 
@@ -942,12 +953,16 @@ export default class BetterCrafting extends Mod {
     private sendStatus(to: any, status: IBetterCraftingRequestStatus): void {
         this.debugLog(`Sending status ${status.requestId}: ${status.kind}/${status.state}.`, status);
         const packet = new BetterCraftingStatusPacket();
-        packet.status = status;
+        packet.status = { ...status, protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION };
         packet.sendTo(to);
     }
 
     /** Client-side: handles error-only status messages from the server. */
     public handleMultiplayerStatus(status: IBetterCraftingRequestStatus): void {
+        if (status.protocolVersion !== BETTER_CRAFTING_PROTOCOL_VERSION) {
+            this.showMultiplayerMessage("Better Crafting 1.8.0 must be installed on the server and every client.");
+            return;
+        }
         this.debugLog(`Received status ${status.requestId}: ${status.kind}/${status.state}.`, status);
         if (status.selectionFailure) {
             this.debugLog(`Status ${status.requestId} failure details:`, status.selectionFailure);
@@ -979,30 +994,33 @@ export default class BetterCrafting extends Mod {
         return (entity as any)?.identifier as string | undefined;
     }
 
-    private getLiveServerPass(playerKey: number): IServerCraftPass | undefined {
-        const pass = this.serverCraftPasses.get(playerKey);
-        if (!pass) return;
-
-        if (pass.remaining <= 0 || pass.expiresAt < Date.now()) {
-            this.serverCraftPasses.delete(playerKey);
-            return;
-        }
-
-        return pass;
+    private getLiveServerOperation(playerKey: number): IServerCraftOperation | undefined {
+        return this.serverCraftOperations.get(playerKey);
     }
 
-    private hasLiveServerPass(playerKey: number): boolean {
-        return this.getLiveServerPass(playerKey) !== undefined;
+    private hasLiveServerOperation(playerKey: number): boolean {
+        return this.getLiveServerOperation(playerKey) !== undefined;
     }
 
-    private rejectLivePass(connection: any, request: { requestId: number; kind: ICraftApprovalResponse["kind"] }, playerKey: number): boolean {
-        if (!this.hasLiveServerPass(playerKey)) return false;
+    private rejectLiveOperation(connection: any, request: { requestId: number; kind: ICraftApprovalResponse["kind"] }, playerKey: number): boolean {
+        if (!this.hasLiveServerOperation(playerKey)) return false;
 
         this.sendApproval(connection, {
             requestId: request.requestId,
             kind: request.kind,
             approved: false,
             message: "A previous crafting batch is still active.",
+        });
+        return true;
+    }
+
+    private rejectProtocolMismatch(connection: any, request: { requestId: number; kind: ICraftApprovalResponse["kind"]; protocolVersion?: string }): boolean {
+        if (request.protocolVersion === BETTER_CRAFTING_PROTOCOL_VERSION) return false;
+        this.sendApproval(connection, {
+            requestId: request.requestId,
+            kind: request.kind,
+            approved: false,
+            message: "Better Crafting 1.8.0 must be installed on the server and every client.",
         });
         return true;
     }
@@ -1037,16 +1055,14 @@ export default class BetterCrafting extends Mod {
         });
     }
 
-    /** Server-side: revokes remaining passes when the client aborts a bulk operation. */
+    /** Server-side: revokes the operation when the client aborts it. */
     public abortServerRequest(connection: any, request: IBulkActionAbortRequest): void {
+        if (request.protocolVersion !== BETTER_CRAFTING_PROTOCOL_VERSION) return;
         const player = this.getPlayerFromConnection(connection);
         const key = this.getPlayerKey(player);
         if (key === undefined) return;
 
-        const pass = this.serverCraftPasses.get(key);
-        if (pass && pass.requestId === request.requestId) {
-            this.serverCraftPasses.delete(key);
-        }
+        this.serverCraftOperations.abort(key, request.requestId);
     }
 
     public processVanillaBypassPermit(connection: any, request: IVanillaCraftBypassPermitRequest): void {
@@ -1055,6 +1071,7 @@ export default class BetterCrafting extends Mod {
             request,
         });
         const player = this.getPlayerFromConnection(connection);
+        if (this.rejectProtocolMismatch(connection, { ...request, kind: "vanillaBypass" })) return;
         const key = this.getPlayerKey(player);
         if (key === undefined) {
             this.sendApproval(connection, {
@@ -1065,7 +1082,7 @@ export default class BetterCrafting extends Mod {
             });
             return;
         }
-        if (this.rejectLivePass(connection, { requestId: request.requestId, kind: "vanillaBypass" }, key)) return;
+        if (this.rejectLiveOperation(connection, { requestId: request.requestId, kind: "vanillaBypass" }, key)) return;
 
         const recipe = itemDescriptions[request.itemType]?.recipe;
         if (!recipe) {
@@ -1078,17 +1095,14 @@ export default class BetterCrafting extends Mod {
             return;
         }
 
-        this.serverCraftPasses.set(key, {
-            actionType: ActionType.Craft,
-            kind: "vanillaBypass",
+        this.serverCraftOperations.create(key, request.requestId, "vanillaBypass", [{
+            kind: "craft",
             itemType: request.itemType,
-            remaining: 1,
-            requestId: request.requestId,
-            expiresAt: Date.now() + 10_000,
-        });
-
-        this.serverVanillaBypassPermits.delete(key);
-        this.debugLog(`Granted vanilla bypass pass ${request.requestId} to player ${key}.`, {
+            requiredItemIds: request.requiredItemIds,
+            consumedItemIds: request.consumedItemIds,
+            baseItemId: request.baseItemId,
+        }]);
+        this.debugLog(`Granted vanilla bypass operation ${request.requestId} to player ${key}.`, {
             playerIdentifier: connection?.playerIdentifier,
             playerKey: key,
             itemType: request.itemType,
@@ -1098,7 +1112,7 @@ export default class BetterCrafting extends Mod {
             requestId: request.requestId,
             kind: "vanillaBypass",
             approved: true,
-            passCount: 1,
+            actionCount: 1,
         });
     }
 
@@ -1126,60 +1140,6 @@ export default class BetterCrafting extends Mod {
         };
     }
 
-    private areNumberArraysEqual(left: readonly number[], right: readonly number[]): boolean {
-        if (left.length !== right.length) return false;
-        for (let i = 0; i < left.length; i++) {
-            if (left[i] !== right[i]) return false;
-        }
-
-        return true;
-    }
-
-    private consumeVanillaBypassPermit(executor: Entity, args: any[]): boolean {
-        const key = this.getPlayerKey(executor as Player);
-        if (key === undefined) return false;
-
-        const permit = this.serverVanillaBypassPermits.get(key);
-        if (!permit) {
-            this.debugLog(`No vanilla bypass permit found for player ${key}.`, {
-                playerIdentifier: this.getEntityIdentifier(executor),
-                playerKey: key,
-                argsSummary: this.buildCraftArgsSummary(args),
-            });
-            return false;
-        }
-
-        if (permit.expiresAt < Date.now()) {
-            this.debugLog(`Vanilla bypass permit ${permit.requestId} expired for player ${key}.`);
-            this.serverVanillaBypassPermits.delete(key);
-            return false;
-        }
-
-        const actionDetails = this.getVanillaCraftActionDetails(args);
-        if (!actionDetails) {
-            this.serverVanillaBypassPermits.delete(key);
-            return false;
-        }
-
-        const matches = actionDetails.itemType === permit.itemType
-            && actionDetails.baseItemId === permit.baseItemId
-            && this.areNumberArraysEqual(actionDetails.requiredItemIds, permit.requiredItemIds)
-            && this.areNumberArraysEqual(actionDetails.consumedItemIds, permit.consumedItemIds);
-
-        this.serverVanillaBypassPermits.delete(key);
-
-        if (!matches) {
-            this.debugLog(`Vanilla bypass permit ${permit.requestId} did not match server craft args for player ${key}.`, {
-                permit,
-                actionDetails,
-            });
-            return false;
-        }
-
-        this.debugLog(`Consumed vanilla bypass permit ${permit.requestId} for player ${key}.`, actionDetails);
-        return true;
-    }
-
     private trySendVanillaBypassPermit(args: any[]): boolean {
         if (!this.isRemoteMultiplayerClient()) return false;
 
@@ -1200,6 +1160,7 @@ export default class BetterCrafting extends Mod {
         const { requestId, promise } = this.requestApproval(currentRequestId => {
             const packet = new BetterCraftingVanillaBypassPermitPacket();
             packet.request = {
+                protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION,
                 requestId: currentRequestId,
                 ...actionDetails,
             };
@@ -1249,89 +1210,47 @@ export default class BetterCrafting extends Mod {
         }
     }
 
-    /**
-     * Server-side: checks whether the executor has a valid pass for the given
-     * action type, consumes one pass credit, and returns true if allowed.
-     */
-    private consumeServerPass(executor: Entity, actionType: ActionType, args: any[]): boolean {
+    /** Server-side: consumes the next exact action authorized for this player. */
+    private consumeServerOperation(executor: Entity, actionType: ActionType, args: any[]): boolean {
         const key = this.getPlayerKey(executor as Player);
         if (key === undefined) return false;
 
-        const pass = this.serverCraftPasses.get(key);
-        if (!pass) {
-            this.debugLog(`No server pass found for player ${key}.`, {
-                playerIdentifier: this.getEntityIdentifier(executor),
-                playerKey: key,
-                actionType,
-                argsSummary: this.buildCraftArgsSummary(args),
-            });
-            return false;
-        }
-
-        if (pass.actionType !== actionType) {
-            this.debugLog(`Server pass action type mismatch for player ${key}.`, {
-                playerIdentifier: this.getEntityIdentifier(executor),
-                playerKey: key,
-                requestedActionType: actionType,
-                pass,
-                argsSummary: this.buildCraftArgsSummary(args),
-            });
-            return false;
-        }
-        if (pass.expiresAt < Date.now()) {
-            this.debugLog(`Pass expired for player ${key}.`);
-            this.serverCraftPasses.delete(key);
-            return false;
-        }
-
+        let fingerprint: BetterCraftingActionFingerprint | undefined;
         if (actionType === ActionType.Craft) {
-            if ((args[0] as ItemType | undefined) !== pass.itemType) {
-                this.debugLog(`Server craft pass item type mismatch for player ${key}.`, {
-                    playerIdentifier: this.getEntityIdentifier(executor),
-                    playerKey: key,
-                    pass,
-                    argsSummary: this.buildCraftArgsSummary(args),
-                });
-                return false;
+            const details = this.getVanillaCraftActionDetails(args);
+            if (details) {
+                fingerprint = {
+                    kind: "craft",
+                    itemType: details.itemType,
+                    requiredItemIds: details.requiredItemIds,
+                    consumedItemIds: details.consumedItemIds,
+                    baseItemId: details.baseItemId,
+                };
             }
         } else if (actionType === ActionType.Dismantle) {
-            const item = isItemArg(args[0]) ? args[0] : undefined;
-            const itemId = getItemId(item);
-            if (!item || item.type !== pass.itemType || itemId === undefined) {
-                this.debugLog(`Server dismantle pass target mismatch for player ${key}.`, {
-                    playerIdentifier: this.getEntityIdentifier(executor),
-                    playerKey: key,
-                    pass,
-                    itemType: item?.type,
-                    itemId,
-                });
-                return false;
+            const target = isItemArg(args[0]) ? args[0] : undefined;
+            const targetItemId = getItemId(target);
+            const requiredItem = isItemArg(args[1]) ? args[1] : undefined;
+            if (target && targetItemId !== undefined) {
+                fingerprint = {
+                    kind: "dismantle",
+                    itemType: target.type,
+                    targetItemId,
+                    requiredItemId: getItemId(requiredItem),
+                };
             }
-            if (pass.targetItemIds && !pass.targetItemIds.has(itemId)) {
-                this.debugLog(`Server dismantle pass item id mismatch for player ${key}.`, {
-                    playerIdentifier: this.getEntityIdentifier(executor),
-                    playerKey: key,
-                    pass,
-                    itemId,
-                });
-                return false;
-            }
-            pass.targetItemIds?.delete(itemId);
         }
 
-        pass.remaining--;
-        this.debugLog(`Consumed server pass ${pass.requestId} for player ${key}.`, {
+        if (!fingerprint) return false;
+        const result = this.serverCraftOperations.consume(key, fingerprint);
+        this.debugLog(`Server operation action ${result} for player ${key}.`, {
             playerIdentifier: this.getEntityIdentifier(executor),
             playerKey: key,
             actionType,
-            remaining: pass.remaining,
+            fingerprint,
             argsSummary: this.buildCraftArgsSummary(args),
         });
-        if (pass.remaining <= 0) {
-            this.serverCraftPasses.delete(key);
-        }
-
-        return true;
+        return result === "accepted";
     }
 
     // ── Panel management ──────────────────────────────────────────────────────
@@ -1434,6 +1353,7 @@ export default class BetterCrafting extends Mod {
             slotIndex?: number;
             failureReason?: ISelectionFailureDetails["reason"];
             matchingItemCache?: MatchingItemCache;
+            allowProtectedItems?: boolean;
         } = {},
     ): IResolutionResult<Item[]> {
         const candidates = this.findMatchingItems(player, type, options.matchingItemCache);
@@ -1470,7 +1390,7 @@ export default class BetterCrafting extends Mod {
                     }),
                 };
             }
-            if (isItemProtected(item)) {
+            if (!isProtectedSelectionAllowed(isItemProtected(item), options.allowProtectedItems)) {
                 return {
                     failure: this.createSelectionFailure("itemProtected", {
                         slotIndex: options.slotIndex,
@@ -1619,6 +1539,7 @@ export default class BetterCrafting extends Mod {
                     slotIndex: i,
                     failureReason: "pinnedToolUnavailable",
                     matchingItemCache,
+                    allowProtectedItems: request.allowProtectedItems,
                 });
                 const usedCount = getUsedSelectionCount(component.requiredAmount, component.consumedAmount);
                 if (resolvedUsed.value && resolvedUsed.value.length >= usedCount) {
@@ -1632,10 +1553,11 @@ export default class BetterCrafting extends Mod {
             const pinnedToolIds = pinnedToolSelections.get(i) ?? [];
             if (pinnedToolIds.length === 0) continue;
 
-            const resolvedPinned = this.resolveSelectedItems(player, component.type, pinnedToolIds, reservedIds, {
+                const resolvedPinned = this.resolveSelectedItems(player, component.type, pinnedToolIds, reservedIds, {
                 slotIndex: i,
                 failureReason: "pinnedToolUnavailable",
-                matchingItemCache,
+                    matchingItemCache,
+                    allowProtectedItems: request.allowProtectedItems,
             });
             if (resolvedPinned.value && resolvedPinned.value.length >= component.requiredAmount) {
                 preReservedToolSelections.set(i, resolvedPinned.value.slice(0, component.requiredAmount));
@@ -1647,7 +1569,9 @@ export default class BetterCrafting extends Mod {
             const baseCandidates = this.findMatchingItems(player, recipe.baseComponent, matchingItemCache)
                 .filter(item => {
                     const itemId = getItemId(item);
-                    return itemId !== undefined && !reservedIds.has(itemId) && !isItemProtected(item);
+                    return itemId !== undefined
+                        && !reservedIds.has(itemId)
+                        && isProtectedSelectionAllowed(isItemProtected(item), request.allowProtectedItems);
                 });
             if (baseCandidates.length === 0) {
                 return {
@@ -1689,7 +1613,9 @@ export default class BetterCrafting extends Mod {
                 const candidates = this.findMatchingItems(player, component.type, matchingItemCache)
                     .filter(item => {
                         const itemId = getItemId(item);
-                        return itemId !== undefined && !reservedIds.has(itemId) && !isItemProtected(item);
+                        return itemId !== undefined
+                            && !reservedIds.has(itemId)
+                            && isProtectedSelectionAllowed(isItemProtected(item), request.allowProtectedItems);
                     })
                     .slice(0, consumedCount);
                 if (candidates.length < consumedCount) {
@@ -1734,7 +1660,9 @@ export default class BetterCrafting extends Mod {
             const candidates = this.findMatchingItems(player, component.type, matchingItemCache)
                 .filter(item => {
                     const itemId = getItemId(item);
-                    return itemId !== undefined && !reservedIds.has(itemId) && !isItemProtected(item);
+                    return itemId !== undefined
+                        && !reservedIds.has(itemId)
+                        && isProtectedSelectionAllowed(isItemProtected(item), request.allowProtectedItems);
                 })
                 .slice(0, component.requiredAmount);
             if (candidates.length < component.requiredAmount) {
@@ -1770,6 +1698,14 @@ export default class BetterCrafting extends Mod {
     private resolveDismantleTargets(player: Player, request: IDismantleRequest): Item[] | undefined {
         if (request.requiredItemId !== undefined && request.targetItemIds.includes(request.requiredItemId)) return;
 
+        if (request.requiredItemId !== undefined) {
+            const requiredType = itemDescriptions[request.itemType]?.dismantle?.required;
+            if (requiredType === undefined) return;
+            const requiredItem = this.findMatchingItems(player, requiredType)
+                .find(item => getItemId(item) === request.requiredItemId);
+            if (!requiredItem || !isProtectedSelectionAllowed(isItemProtected(requiredItem), request.allowProtectedItems)) return;
+        }
+
         const nearby = this.findMatchingItems(player, request.itemType);
         const byId = new Map<number, Item>();
         for (const item of nearby) {
@@ -1782,7 +1718,7 @@ export default class BetterCrafting extends Mod {
         const resolved: Item[] = [];
         for (const itemId of request.targetItemIds) {
             const item = byId.get(itemId);
-            if (!item || isItemProtected(item)) return;
+            if (!item || !isProtectedSelectionAllowed(isItemProtected(item), request.allowProtectedItems)) return;
             resolved.push(item);
         }
 
@@ -1794,7 +1730,7 @@ export default class BetterCrafting extends Mod {
     /**
      * Single craft — requests server approval on MP clients, then executes the
      * vanilla Craft action locally so Wayward's normal multiplayer sync handles
-     * the ActionPacket. The server's permanent block will consume a pass credit.
+     * the ActionPacket. The server's permanent block consumes the approved fingerprint.
      */
     private async executeCraft(
         itemType: ItemType,
@@ -1808,8 +1744,10 @@ export default class BetterCrafting extends Mod {
         const staminaCost = getCraftStaminaCost(recipe.level);
         if (this.panel?.isSafeCraftingEnabled() && getCurrentStamina() < staminaCost) return;
 
+        let craftRequestId: number | undefined;
         if (this.isRemoteMultiplayerClient()) {
             const { promise } = this.requestApproval(requestId => {
+                craftRequestId = requestId;
                 const request = this.panel?.serializeCraftSelectionRequest(requestId);
                 if (!request) return false;
                 this.debugLog(`Dispatching craft approval request ${requestId}.`, this.panel?.buildCraftRequestDiagnostics(request));
@@ -1822,7 +1760,10 @@ export default class BetterCrafting extends Mod {
             if (!approved) return;
         }
 
-        if (this.panel?.isSafeCraftingEnabled() && getCurrentStamina() < staminaCost) return;
+        if (this.panel?.isSafeCraftingEnabled() && getCurrentStamina() < staminaCost) {
+            this.abortRemoteServerOperation(craftRequestId);
+            return;
+        }
 
         this.bypassIntercept = true;
         try {
@@ -1864,6 +1805,7 @@ export default class BetterCrafting extends Mod {
             }
         } finally {
             this.bypassIntercept = false;
+            this.abortRemoteServerOperation(craftRequestId);
         }
     }
 
@@ -1962,6 +1904,13 @@ export default class BetterCrafting extends Mod {
         }
     }
 
+    private abortRemoteServerOperation(requestId: number | undefined): void {
+        if (requestId === undefined || !this.isRemoteMultiplayerClient()) return;
+        const abortPacket = new BetterCraftingAbortRequestPacket();
+        abortPacket.request = { requestId, protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION };
+        abortPacket.send();
+    }
+
     private canUseForDismantle(requiredItem?: Item, leaveOneUse = false): boolean {
         if (!requiredItem) return true;
 
@@ -1976,6 +1925,7 @@ export default class BetterCrafting extends Mod {
      * Returns a cleanup function that unsubscribes all handlers.
      */
     private registerBulkInterruptHooks(): () => void {
+        const player = localPlayer;
         const moveHandler = (_: any, fromTile: Tile, toTile: Tile) => {
             if (fromTile !== toTile) this.abortBulkCraft("movement");
         };
@@ -1986,12 +1936,12 @@ export default class BetterCrafting extends Mod {
             }
         };
 
-        localPlayer.event.subscribe("postMove", moveHandler);
-        localPlayer.event.subscribe("statChanged", statHandler);
+        player.event.subscribe("postMove", moveHandler);
+        player.event.subscribe("statChanged", statHandler);
 
         return () => {
-            localPlayer.event.unsubscribe("postMove", moveHandler);
-            localPlayer.event.unsubscribe("statChanged", statHandler);
+            player.event.unsubscribe("postMove", moveHandler);
+            player.event.unsubscribe("statChanged", statHandler);
         };
     }
 
@@ -2011,7 +1961,7 @@ export default class BetterCrafting extends Mod {
         quantity: number,
         excludedIds: Set<number>,
     ): Promise<void> {
-        // Remote MP clients request approval + passes from the server, then
+        // Remote MP clients request an exact ordered operation from the server, then
         // fall through to the same local bulk loop the host uses.
         let bulkRequestId: number | undefined;
         if (this.isRemoteMultiplayerClient()) {
@@ -2029,10 +1979,16 @@ export default class BetterCrafting extends Mod {
             if (!approved) return;
         }
 
-        if (this.isBulkCrafting) return;
+        if (this.isBulkCrafting) {
+            this.abortRemoteServerOperation(bulkRequestId);
+            return;
+        }
 
         const recipe = itemDescriptions[itemType]?.recipe;
-        if (!recipe) return;
+        if (!recipe) {
+            this.abortRemoteServerOperation(bulkRequestId);
+            return;
+        }
 
         const staminaCost = getCraftStaminaCost(recipe.level);
 
@@ -2041,12 +1997,6 @@ export default class BetterCrafting extends Mod {
         const cleanupHooks = this.registerBulkInterruptHooks();
         this.panel?.setBulkAbortCallback(() => {
             this.abortBulkCraft("user_stop");
-            // Tell server to revoke remaining passes so stale ActionPackets are blocked.
-            if (bulkRequestId !== undefined && this.isRemoteMultiplayerClient()) {
-                const abortPacket = new BetterCraftingAbortRequestPacket();
-                abortPacket.request = { requestId: bulkRequestId };
-                abortPacket.send();
-            }
         });
         this.panel?.onBulkCraftStart(quantity);
 
@@ -2077,11 +2027,6 @@ export default class BetterCrafting extends Mod {
                     if (message) {
                         this.abortBulkCraft("selection_invalid");
                         this.panel?.showMultiplayerMessage(message);
-                        if (bulkRequestId !== undefined && this.isRemoteMultiplayerClient()) {
-                            const abortPacket = new BetterCraftingAbortRequestPacket();
-                            abortPacket.request = { requestId: bulkRequestId };
-                            abortPacket.send();
-                        }
                     }
                     break;
                 }
@@ -2140,6 +2085,7 @@ export default class BetterCrafting extends Mod {
                 await turnEndPromise;
             }
         } finally {
+            this.abortRemoteServerOperation(bulkRequestId);
             cleanupHooks();
             this.bulkAbortController = null;
             this.panel?.setBulkAbortCallback(null);
@@ -2165,24 +2111,21 @@ export default class BetterCrafting extends Mod {
             if (!approved) return;
         }
 
-        if (this.isBulkCrafting || items.length === 0) return;
+        if (this.isBulkCrafting || items.length === 0) {
+            this.abortRemoteServerOperation(dismantleRequestId);
+            return;
+        }
 
         this.bulkAbortController = { aborted: false, reason: "", resolveWait: null };
         const cleanupHooks = this.registerBulkInterruptHooks();
         this.panel?.setBulkAbortCallback(() => {
             this.abortBulkCraft("user_stop");
-            if (dismantleRequestId !== undefined && this.isRemoteMultiplayerClient()) {
-                const abortPacket = new BetterCraftingAbortRequestPacket();
-                abortPacket.request = { requestId: dismantleRequestId };
-                abortPacket.send();
-            }
         });
         this.panel?.onBulkCraftStart(items.length, "Dismantling");
 
         this.isBulkCrafting = true;
         this.bypassIntercept = true;
         let activeRequiredItem = requiredItem;
-        let stopAfterCurrent = false;
 
         try {
             for (let i = 0; i < items.length; i++) {
@@ -2199,7 +2142,7 @@ export default class BetterCrafting extends Mod {
                     const resolvedRequiredItem = this.panel?.resolveDismantleRequiredSelection() ?? activeRequiredItem;
                     const preserveDurability = this.panel?.shouldPreserveDismantleRequiredDurability() ?? true;
                     if (!resolvedRequiredItem || !this.canUseForDismantle(resolvedRequiredItem, preserveDurability)) break;
-                    stopAfterCurrent = activeRequiredItem !== undefined && resolvedRequiredItem !== activeRequiredItem;
+                    if (activeRequiredItem !== undefined && resolvedRequiredItem !== activeRequiredItem) break;
                     activeRequiredItem = resolvedRequiredItem;
                 } else {
                     activeRequiredItem = undefined;
@@ -2224,9 +2167,9 @@ export default class BetterCrafting extends Mod {
                 this.panel?.setBulkProgress(i + 1, items.length, "Dismantling");
                 this.panel?.refreshDismantleView(true, true, true);
                 await turnEndPromise;
-                if (stopAfterCurrent) break;
             }
         } finally {
+            this.abortRemoteServerOperation(dismantleRequestId);
             cleanupHooks();
             this.bulkAbortController = null;
             this.panel?.setBulkAbortCallback(null);
@@ -2247,11 +2190,12 @@ export default class BetterCrafting extends Mod {
             request,
         });
         const player = this.getPlayerFromConnection(connection);
+        if (this.rejectProtocolMismatch(connection, { ...request, kind: "craft" })) return;
         if (!player) return;
 
         const key = this.getPlayerKey(player);
         if (key === undefined) return;
-        if (this.rejectLivePass(connection, { requestId: request.requestId, kind: "craft" }, key)) return;
+        if (this.rejectLiveOperation(connection, { requestId: request.requestId, kind: "craft" }, key)) return;
 
         const resolved = this.resolveCraftSelection(player, request);
         if (!resolved.value) {
@@ -2268,15 +2212,14 @@ export default class BetterCrafting extends Mod {
             return;
         }
 
-        this.serverCraftPasses.set(key, {
-            actionType: ActionType.Craft,
+        this.serverCraftOperations.create(key, request.requestId, "craft", [{
             kind: "craft",
             itemType: request.itemType,
-            remaining: 1,
-            requestId: request.requestId,
-            expiresAt: Date.now() + 30_000,
-        });
-        this.debugLog(`Granted craft pass ${request.requestId} to player ${key}.`, {
+            requiredItemIds: getItemIds(resolved.value.required, item => getItemId(item)),
+            consumedItemIds: getItemIds(resolved.value.consumed, item => getItemId(item)),
+            baseItemId: getItemId(resolved.value.base),
+        }]);
+        this.debugLog(`Granted craft operation ${request.requestId} to player ${key}.`, {
             playerIdentifier: connection?.playerIdentifier,
             playerKey: key,
             itemType: request.itemType,
@@ -2286,14 +2229,14 @@ export default class BetterCrafting extends Mod {
             requestId: request.requestId,
             kind: "craft",
             approved: true,
-            passCount: 1,
+            actionCount: 1,
         });
     }
 
     /**
-     * Server-side: validates the bulk-craft request, grants N passes (one per
-     * iteration), and sends an approval response. The client runs the bulk loop
-     * locally; each iteration's ActionPacket consumes one pass.
+     * Server-side: validates the complete bulk-craft request, records every
+     * approved fingerprint, and sends an approval response. The client runs the
+     * bulk loop locally; each ActionPacket consumes its next exact fingerprint.
      */
     public processBulkCraftRequest(connection: any, request: IBulkCraftRequest): void {
         this.debugLog(`Received bulk craft approval request ${request.requestId}.`, {
@@ -2301,11 +2244,12 @@ export default class BetterCrafting extends Mod {
             request,
         });
         const player = this.getPlayerFromConnection(connection);
+        if (this.rejectProtocolMismatch(connection, { ...request, kind: "bulkCraft" })) return;
         if (!player) return;
 
         const key = this.getPlayerKey(player);
         if (key === undefined) return;
-        if (this.rejectLivePass(connection, { requestId: request.requestId, kind: "bulkCraft" }, key)) return;
+        if (this.rejectLiveOperation(connection, { requestId: request.requestId, kind: "bulkCraft" }, key)) return;
 
         if (!Number.isFinite(request.quantity) || !Number.isInteger(request.quantity) || request.quantity <= 0 || request.quantity > MAX_BULK_CRAFT_QUANTITY) {
             this.sendApproval(connection, {
@@ -2329,6 +2273,7 @@ export default class BetterCrafting extends Mod {
         }
 
         let sessionConsumedIds = new Set<number>();
+        const approvedActions: ICraftActionFingerprint[] = [];
         const matchingItemCache = new Map<string, Item[]>();
         for (let i = 0; i < request.quantity; i++) {
             const resolved = this.resolveBulkSelection(player, request, sessionConsumedIds, matchingItemCache);
@@ -2345,19 +2290,18 @@ export default class BetterCrafting extends Mod {
                 });
                 return;
             }
+            approvedActions.push({
+                kind: "craft",
+                itemType: request.itemType,
+                requiredItemIds: getItemIds(resolved.value.required, item => getItemId(item)),
+                consumedItemIds: getItemIds(resolved.value.consumed, item => getItemId(item)),
+                baseItemId: getItemId(resolved.value.base),
+            });
             sessionConsumedIds = resolved.value.sessionConsumedIds;
         }
 
-        this.serverCraftPasses.set(key, {
-            actionType: ActionType.Craft,
-            kind: "bulkCraft",
-            itemType: request.itemType,
-            remaining: request.quantity,
-            requestId: request.requestId,
-            // Scale timeout: 30s base + 2s per craft iteration.
-            expiresAt: Date.now() + 30_000 + (request.quantity * 2_000),
-        });
-        this.debugLog(`Granted bulk craft pass ${request.requestId} to player ${key}.`, {
+        this.serverCraftOperations.create(key, request.requestId, "bulkCraft", approvedActions);
+        this.debugLog(`Granted bulk craft operation ${request.requestId} to player ${key}.`, {
             playerIdentifier: connection?.playerIdentifier,
             playerKey: key,
             itemType: request.itemType,
@@ -2368,13 +2312,13 @@ export default class BetterCrafting extends Mod {
             requestId: request.requestId,
             kind: "bulkCraft",
             approved: true,
-            passCount: request.quantity,
+            actionCount: request.quantity,
         });
     }
 
     /**
-     * Server-side: validates the dismantle request, grants N passes (one per
-     * target), and sends an approval response.
+     * Server-side: validates the dismantle request, records every target
+     * fingerprint, and sends an approval response.
      */
     public processDismantleRequest(connection: any, request: IDismantleRequest): void {
         this.debugLog(`Received dismantle approval request ${request.requestId}.`, {
@@ -2382,11 +2326,12 @@ export default class BetterCrafting extends Mod {
             request,
         });
         const player = this.getPlayerFromConnection(connection);
+        if (this.rejectProtocolMismatch(connection, { ...request, kind: "dismantle" })) return;
         if (!player) return;
 
         const key = this.getPlayerKey(player);
         if (key === undefined) return;
-        if (this.rejectLivePass(connection, { requestId: request.requestId, kind: "dismantle" }, key)) return;
+        if (this.rejectLiveOperation(connection, { requestId: request.requestId, kind: "dismantle" }, key)) return;
 
         const dismantle = itemDescriptions[request.itemType]?.dismantle;
         if (!dismantle) {
@@ -2410,16 +2355,13 @@ export default class BetterCrafting extends Mod {
             return;
         }
 
-        this.serverCraftPasses.set(key, {
-            actionType: ActionType.Dismantle,
+        this.serverCraftOperations.create(key, request.requestId, "dismantle", targets.map(target => ({
             kind: "dismantle",
             itemType: request.itemType,
-            remaining: targets.length,
-            requestId: request.requestId,
-            expiresAt: Date.now() + 30_000 + (targets.length * 2_000),
-            targetItemIds: new Set(request.targetItemIds),
-        });
-        this.debugLog(`Granted dismantle pass ${request.requestId} to player ${key}.`, {
+            targetItemId: getItemId(target)!,
+            requiredItemId: request.requiredItemId,
+        })));
+        this.debugLog(`Granted dismantle operation ${request.requestId} to player ${key}.`, {
             playerIdentifier: connection?.playerIdentifier,
             playerKey: key,
             itemType: request.itemType,
@@ -2431,7 +2373,7 @@ export default class BetterCrafting extends Mod {
             requestId: request.requestId,
             kind: "dismantle",
             approved: true,
-            passCount: targets.length,
+            actionCount: targets.length,
         });
     }
 
@@ -2467,16 +2409,16 @@ export default class BetterCrafting extends Mod {
     ): false | void {
         // ── Server-side: permanent block for remote players' Craft/Dismantle ──
         // Blocks stale vanilla ActionPackets that race ahead of the mod's
-        // interception on the client. Approved actions consume a pass credit
-        // granted by processCraftRequest / processBulkCraftRequest / processDismantleRequest.
+        // interception on the client. Approved actions consume the next exact
+        // fingerprint granted by processCraftRequest, processBulkCraftRequest,
+        // or processDismantleRequest.
         if (multiplayer?.isServer) {
             if (actionType === ActionType.Craft || actionType === ActionType.Dismantle) {
                 const executor = actionApi.executor;
                 if (executor !== localPlayer) {
                     const player = executor as Player;
                     const playerKey = this.getPlayerKey(player);
-                    const pass = playerKey === undefined ? undefined : this.serverCraftPasses.get(playerKey);
-                    const permit = playerKey === undefined ? undefined : this.serverVanillaBypassPermits.get(playerKey);
+                    const operation = playerKey === undefined ? undefined : this.serverCraftOperations.get(playerKey);
                     const actionDetails = actionType === ActionType.Craft
                         ? this.getVanillaCraftActionDetails(args)
                         : undefined;
@@ -2485,16 +2427,12 @@ export default class BetterCrafting extends Mod {
                         playerKey,
                         actionType,
                         itemType: args[0] as ItemType | undefined,
-                        pass,
-                        bypassPermit: permit,
+                        operation,
                         actionDetails,
                         argsSummary: this.buildCraftArgsSummary(args),
                     });
-                    if (actionType === ActionType.Craft && this.consumeVanillaBypassPermit(executor, args)) {
+                    if (this.consumeServerOperation(executor, actionType, args)) {
                         return;
-                    }
-                    if (this.consumeServerPass(executor, actionType, args)) {
-                        return; // Pass consumed — allow this mod-approved action through.
                     }
                     if (actionType === ActionType.Craft) {
                         this.reportBlockedRemoteCraft(player, "That vanilla craft could not be validated in multiplayer. Try again without bypass if it keeps happening.", {
@@ -2502,36 +2440,15 @@ export default class BetterCrafting extends Mod {
                             playerKey,
                             actionType,
                             itemType: args[0] as ItemType | undefined,
-                            requestId: pass?.requestId ?? permit?.requestId,
+                            requestId: operation?.requestId,
                             actionDetails,
                             argsSummary: this.buildCraftArgsSummary(args),
-                            pass: pass
-                                ? {
-                                    kind: pass.kind,
-                                    requestId: pass.requestId,
-                                    remaining: pass.remaining,
-                                    expiresAt: pass.expiresAt,
-                                    itemType: pass.itemType,
-                                }
-                                : undefined,
-                            bypassPermit: permit
-                                ? {
-                                    requestId: permit.requestId,
-                                    expiresAt: permit.expiresAt,
-                                    itemType: permit.itemType,
-                                }
-                                : undefined,
+                            operation,
                             reason: !actionDetails
                                 ? "actionArgsUnserializable"
-                                : pass
-                                    ? pass.expiresAt < Date.now()
-                                        ? "approvalGrantedButPassExpired"
-                                        : "approvalGrantedButPassMismatch"
-                                    : permit
-                                        ? permit.expiresAt < Date.now()
-                                            ? "bypassPermitExpired"
-                                            : "bypassPermitMismatch"
-                                        : "noApprovalRequest",
+                                : operation
+                                    ? "operationMismatch"
+                                    : "noApprovalRequest",
                         });
                     } else {
                         this.reportBlockedRemoteCraft(player, "That dismantle action could not be validated in multiplayer. Try again if it keeps happening.", {
@@ -2539,18 +2456,10 @@ export default class BetterCrafting extends Mod {
                             playerKey,
                             actionType,
                             itemType: isItemArg(args[0]) ? args[0].type : undefined,
-                            requestId: pass?.requestId,
+                            requestId: operation?.requestId,
                             argsSummary: this.buildCraftArgsSummary(args),
-                            pass: pass
-                                ? {
-                                    kind: pass.kind,
-                                    requestId: pass.requestId,
-                                    remaining: pass.remaining,
-                                    expiresAt: pass.expiresAt,
-                                    itemType: pass.itemType,
-                                }
-                                : undefined,
-                            reason: pass ? "approvalGrantedButPassMismatch" : "dismantlePassMissing",
+                            operation,
+                            reason: operation ? "operationMismatch" : "dismantleOperationMissing",
                         });
                     }
                     return false;

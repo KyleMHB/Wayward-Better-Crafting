@@ -1,9 +1,9 @@
 {
 	"name": "Better Crafting",
-	"description": "Take control of your crafting by choosing exactly which components to use - including bulk",
-	"version": "1.7.6",
-	"author": "Kyle HB",
-	"waywardVersion": "2.15.3-beta",
+	"description": "Choose exact items for crafting, bulk crafting, and dismantling",
+	"version": "1.8.0",
+	"author": "Kyle MHB",
+	"waywardVersion": "2.15.5-beta",
 	"unloadable": true,
 	"file": "betterCrafting.js",
 	"multiplayer": "compatible",

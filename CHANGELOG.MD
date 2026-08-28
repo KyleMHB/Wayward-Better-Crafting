@@ -1,122 +1,85 @@
-# Better Crafting Change Summary
+# Changelog
 
-This file summarizes the changes made across the project chats and commits for the Better Crafting Wayward mod.
+## 2026-08-28 - 1.8.0
 
-## Current Version
+### Added
 
-- Mod version is `1.7.6`.
-- Wayward compatibility is `2.15.3-beta`.
-- Steam Workshop published file id is `3701391059`.
+- Added reproducible setup for Wayward 2.15.5-beta declarations pinned to commit `257c6ea6cb41ace337394b58026b4a624e785a11`.
+- Added exact, ordered server operation records for normal crafting, bulk crafting, dismantling, and approved vanilla bypass actions.
+- Added independent session-only protected-item options for bulk crafting and dismantling.
+- Added executable server operation and filter input isolation tests.
+- Added release, decision, history, project, and testing documentation.
 
-## Gameplay And Crafting Flow
+### Changed
 
-- Reworked Better Crafting from the imported precision-crafting base into a full crafting, bulk crafting, and dismantling workflow.
+- Changed multiplayer crafting to require matching Better Crafting 1.8.0 installations and server approval of exact item fingerprints.
+- Changed status messages to remain visible outside mode-specific scrolling areas and use independent lifetimes.
+- Changed filter fields to isolate keydown, keyup, and keypress events from game controls.
+- Changed inventory and document listener cleanup to retain and unsubscribe from the exact original source.
+- Changed project licensing to GPL-3.0-only under Kyle MHB.
+- Changed CI and package preparation to install and verify pinned Wayward declarations automatically.
+
+### Fixed
+
+- Fixed duplicate, reordered, altered, expired, and wrong-output multiplayer actions being able to reuse broad approval state.
+- Fixed stale server operations and client action state during abort, close, player replacement, disconnect, and unload paths.
+- Fixed protected-item eligibility so server validation matches the explicit mode opt-in.
+- Fixed older message timers removing newer status messages.
+- Fixed filter typing reaching outer game handlers.
+
+### Release
+
+- Prepared a versioned GitHub Actions artifact for tag or manual runs. Publishing a GitHub Release and Steam Workshop update remains a separate approval-gated action.
+
+## 2026-05-02
+
+### Added
+
+- Added updated README, Steam Workshop description, and normalized changelog naming for the documentation refresh.
 - Added exact material selection for consumed ingredients, base items, tools, and used requirements.
-- Added smart auto-fill for normal crafting that respects rendered, sorted section candidates.
-- Added bulk crafting quantity controls with safer validation and exact simulation of requested iterations.
-- Added bulk dismantling support with target selection and required-item handling.
-- Added safety stops for bulk actions when movement, damage, stat changes, menu close, or user stop events occur.
-- Added stamina checks for normal crafting, bulk crafting, and dismantling.
-- Added shared stamina normalization logic so normal, bulk, and dismantle paths use the same rules.
+- Added smart auto-fill for normal crafting based on the rendered and sorted candidate lists.
+- Added bulk crafting with quantity controls, exclusion-based material selection, pinned tool selections, and exact iteration simulation.
+- Added precise and bulk dismantling support with target selection and required-item handling.
+- Added safety stops for bulk actions when the player moves, takes damage, loses health, closes the menu, or manually stops the batch.
+- Added stamina validation for normal crafting, bulk crafting, and dismantling.
 - Added durability protection rules for tools and required items, including preserve-one-use behavior.
+- Added section filters and sort controls for large inventories.
+- Added hover inspect details for durability, weight, item grouping, and action tier values.
+- Added pre-craft and dismantle information cards.
+- Added multiplayer-compatible approval and bypass handling for Better Crafting actions.
+- Added runtime package staging, deployment tooling, version synchronization, release packaging, validation workflows, and TypeScript typechecking.
+- Added test coverage for crafting selection helpers, dialog modules, multiplayer regressions, runtime packaging, version synchronization, and TypeScript runner behavior.
+- Added README and Steam Workshop documentation for Better Crafting.
+
+### Changed
+
+- Changed Better Crafting into a full crafting, bulk crafting, and dismantling workflow.
+- Changed crafting, bulk crafting, and dismantling lists to default to Best for Crafting sorting.
+- Changed quality sorting to use descending quality value semantics.
+- Changed the crafting dialog frame, tabs, footer spacing, close button placement, and visual identity for craft and dismantle flows.
+- Changed multiplayer blocked craft reporting to use status packets instead of server-side translation messages.
+- Changed deploy behavior to use the configured local Wayward mods path without cleaning the target by default.
+
+### Fixed
+
 - Fixed non-split consumed component counters.
-- Fixed split-selection defaults so consumed and used item counts are reported separately and correctly.
+- Fixed split-selection defaults so consumed and used item counts are reported separately.
 - Fixed overlapping reservations between consumed, base, used, tool, and dismantle target selections.
 - Fixed explicit tool reservations during auto-selection.
 - Fixed dismantle target reservation overlap when required items are present.
 - Fixed low-stamina validation before normal craft execution.
+- Fixed filtered list reselection so meaningful selected items remain visible.
+- Fixed manual dismantle exclusions so they are preserved across sort and filter changes.
+- Fixed filter inputs so they do not mutate mod-level hotkey state.
+- Fixed multiplayer approval handling so live passes are not overwritten and exhausted passes are consumed correctly.
 
-## Crafting Dialog UI
+### Removed
 
-- Refreshed the crafting dialog frame, tab layout, footer spacing, and close button placement.
-- Added separate normal craft, bulk craft, and dismantle selection state.
-- Added section filters for large inventories.
-- Added active reselection so filtered lists keep meaningful selected items visible.
-- Added section counters based on current selected counts.
-- Added sort controls including Best for Crafting, quality, name, weight, durability, decay, and worth.
-- Defaulted crafting, bulk crafting, and dismantling sections to Best for Crafting.
-- Forced quality sort to use descending quality value semantics.
-- Preserved manual dismantle exclusions across sort and filter changes.
-- Promoted newly selected items to the front while preserving selection order through refreshes.
-- Prevented filter inputs from mutating mod-level hotkey state.
-- Added hover/inspect detail support for durability, weight, grouping, and action tier values.
-- Kept craft and dismantle visual identities distinct, including gold/blue tab identity and neutral dismantle framing.
+- Removed stale superseded dialog files from the Better Crafting codebase.
+- Removed stale local checkout artifacts and generated files from version control.
 
-## Multiplayer
+### Internal
 
-- Added multiplayer-compatible approval and bypass flow for remote crafting.
-- Added protocol support for Better Crafting multiplayer messages.
-- Blocked remote craft attempts report via status packets instead of server-side translation messages.
-- Added diagnostics for approval passes, bypass tracing, and blocked craft handling.
-- Ensured vanilla bypasses are queued for approval and replayed only after approval.
-- Ensured remote multiplayer bypass intercepts block the original craft while approval is pending.
-- Rejected new server approvals while a live pass is already active instead of overwriting it.
-- Added server pass consumption logic that decrements passes and deletes exhausted pass entries.
-- Added request-local matching item caches for bulk approval validation.
-
-## Code Organization
-
-- Split dialog helper logic into smaller modules:
-  - `src/dialog/selection.ts`
-  - `src/dialog/sort.ts`
-  - `src/dialog/theme.ts`
-- Added shared item identity helpers.
-- Added shared item state helpers for protection and durability rules.
-- Added shared crafting selection helpers for split consumption and reservation logic.
-- Added shared DOM helper code for dialog construction behavior.
-- Extracted runtime packaging helpers into scripts.
-- Added TypeScript runner and version synchronization scripts.
-- Refactored server pre-execute and client pre-execute handling into clearer paths.
-- Removed stale Precision Crafting dialog files from the Better Crafting codebase.
-
-## Packaging, Build, And Deploy
-
-- Added runtime package staging logic that whitelists deployable assets.
-- Added deploy script support using `config.toml`.
-- Set deploy target to `E:/Steam/steamapps/common/Wayward/mods/Better Crafting`.
-- Kept deploy target cleaning disabled by default.
-- Added package/version sync between `package.json` and `mod.json`.
-- Added release package workflow.
-- Added validation workflow.
-- Added build verification in CI and dirty-diff detection after build.
-- Added TypeScript typecheck config.
-- Added local npm scripts:
-  - `sync:version`
-  - `build`
-  - `typecheck`
-  - `test`
-  - `verify`
-  - `deploy`
-
-## Tests
-
-- Added Node test coverage for crafting selection helpers.
-- Added dialog module tests for selection, sort, and theme helpers.
-- Added multiplayer headless regression tests.
-- Added runtime package tests.
-- Added version synchronization tests.
-- Added TypeScript runner tests.
-- Added coverage for stale item identities, duplicate filtering, split selections, reservations, low stamina, durability protection, bulk approval, server pass consumption, abort hooks, and strict quantity input.
-- Current observed test result: 53 passing tests.
-
-## Documentation
-
-- Added and updated `README.md` with features, installation, development commands, compatibility, and credits.
-- Added Steam Workshop copy in `steam-workshop-copy.md`.
-- Added `CHANGELOG.MD` as the project change rollup.
-
-## Repository Hygiene
-
-- Removed committed local cache and generated artifacts:
-  - `.npm-cache`
-  - `.DS_Store`
-  - `.codex-write-check`
-- Removed stale local checkout artifacts:
-  - `.claude`
-  - `dist`
-  - `REVIEW_PLAN.md`
-  - `CLAUDE.md`
-  - `tsconfig.tsbuildinfo`
-- Updated `.gitignore` for generated, cache, local, and OS metadata files.
-- Pruned stale Git worktree metadata.
-- Left `node_modules` and `mod-reference` untracked and ignored because they are local build dependencies for this checkout.
+- Refactored dialog helper logic into smaller selection, sorting, theme, DOM, item identity, item state, and crafting selection modules.
+- Refactored server pre-execute and client pre-execute handling into clearer multiplayer paths.
+- Updated repository ignore rules for generated, cache, local, and OS metadata files.

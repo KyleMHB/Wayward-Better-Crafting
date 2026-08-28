@@ -1,65 +1,97 @@
 # Better Crafting
 
-Better Crafting is a Wayward mod that replaces the default crafting prompt with a more precise crafting, bulk crafting, and dismantling workflow.
+Better Crafting is a Wayward mod for exact single-item crafting, bulk crafting, and controlled dismantling. It lets players choose the ingredients, tools, base items, required items, and dismantle targets used by each action.
 
-It is built for players who want exact control over which items are used, safer bulk actions, and faster navigation through large inventories.
-
-Steam Workshop: https://steamcommunity.com/sharedfiles/filedetails/?id=3701391059
+Version 1.8.0 targets Wayward 2.15.5-beta only. Multiplayer requires Better Crafting 1.8.0 on the server and every client.
 
 ## Features
 
-- Exact material selection for normal crafting, including consumed items, base items, tools, and used requirements.
-- Smart auto-fill that selects the best available ingredients when the dialog opens.
-- Filtering and smart sorting for long item lists, including Best for Crafting, quality, name, weight, durability, decay, worth, and more.
-- Crafting, bulk crafting, and dismantling default to Best for Crafting so useful candidates appear first.
-- Bulk crafting with quantity controls, exclusion-based material selection, and pinned tool/used selections.
-- Precise and bulk dismantling support, including target selection and required-item handling.
-- Protected item handling so protected inventory items stay out of bulk batches.
-- Durability safeguards for tools used during bulk crafting and dismantling.
-- Safety stops for bulk actions when health changes, damage is taken, movement occurs, or the menu is closed.
-- Hotkey inspect details for durability, weight, groupings, and action tier levels.
-- Pre-craft and dismantle info cards for checking results before committing resources.
-- Multiplayer compatible when installed on both the server and all clients.
+- Exact material, tool, base-item, and target selection.
+- Smart auto-fill with filtering and Best for Crafting sorting.
+- Bulk crafting with quantity controls, exclusions, and pinned reusable items.
+- Controlled dismantling with explicit targets and required-item handling.
+- Separate session-only `Allow protected items` options for bulk crafting and dismantling.
+- Safe crafting and durability protections, including preserve-one-use behavior.
+- Server-authoritative multiplayer validation bound to the exact approved action order.
+- Visible status messages and input isolation while typing in filters.
 
 ## Installation
 
-Subscribe on the Steam Workshop page, then enable the mod in Wayward.
+### Steam Workshop
 
-For multiplayer, Better Crafting must be installed on both the server and every connecting client.
+1. Subscribe to [Better Crafting on Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3701391059).
+2. Start Wayward and enable Better Crafting in the Mods menu.
 
-## Development
+### GitHub release
 
-Install dependencies:
+1. Download the versioned ZIP from the [GitHub releases page](https://github.com/KyleMHB/Wayward-Better-Crafting/releases).
+2. Extract it to `Wayward/mods/Better Crafting`.
+3. Confirm the folder contains `mod.json`, `betterCrafting.js`, `mod.png`, and the packaged runtime modules.
+4. Enable the mod in Wayward.
+
+Steam publication is handled separately from GitHub release packaging.
+
+## Usage
+
+Open Wayward's crafting menu and choose an item to craft or dismantle. Use Normal for an exact single craft, Bulk for repeated crafting, and Dismantle for controlled dismantling.
+
+Protected items stay excluded from bulk crafting and dismantling by default. Each mode has its own `Allow protected items` option. These options last only until the dialog closes. Safe crafting also returns to its safe setting when the dialog closes.
+
+By default, holding Shift bypasses Better Crafting and uses Wayward's normal crafting flow. Activation mode, activation hotkey, close hotkey, safe crafting, and diagnostic logging are available in the in-game mod settings.
+
+## Multiplayer
+
+Better Crafting 1.8.0 uses a strict operation protocol. The server approves an ordered list of exact item selections before inventory mutation and rejects altered, duplicated, reordered, expired, or mismatched actions.
+
+The server and every client must run Better Crafting 1.8.0. The 1.7.x protocol is not supported.
+
+## Building from source
+
+Requirements:
+
+- Node.js 20 or newer
+- npm
+- Git
+
+From a clean clone:
 
 ```powershell
-npm install
-```
-
-Run the regression suite:
-
-```powershell
-npm test
-```
-
-Build the mod:
-
-```powershell
+npm ci
+npm run verify
 npm run build
 ```
 
-Deploy the built files to the local Wayward mods directory:
+The build commands automatically acquire and verify WaywardGame/types commit `257c6ea6cb41ace337394b58026b4a624e785a11`, corresponding to Wayward 2.15.5-beta.
 
-```powershell
-npm run deploy
-```
+Useful commands:
 
-## Compatibility
+- `npm run setup:types` prepares the pinned Wayward declarations.
+- `npm run typecheck` checks TypeScript without emitting files.
+- `npm test` runs the executable regression tests.
+- `npm run build` rebuilds committed JavaScript and declarations.
+- `node ./scripts/stage-runtime-package.mjs` prepares the runtime-only package.
+- `npm run deploy` deploys to a configured local Wayward install.
 
-- Wayward version: `2.15.3-beta`
-- Multiplayer: compatible with matching server and client installs
+See [TESTING.md](TESTING.md) for the release acceptance matrix and [PROJECT.md](PROJECT.md) for project boundaries.
+
+## Contributing
+
+Issues, fixes, tests, and feature proposals are welcome. Keep changes focused, preserve server authority, and include validation appropriate to the affected behavior.
+
+## Links
+
+- [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3701391059)
+- [GitHub repository](https://github.com/KyleMHB/Wayward-Better-Crafting)
+- [Useful Chests](https://steamcommunity.com/sharedfiles/filedetails/?id=3155748803)
+- [Useful Backpacks and Wheelbarrows](https://steamcommunity.com/sharedfiles/filedetails/?id=3155572127)
+- [Support Kyle on Ko-fi](https://ko-fi.com/I7L525WMJ6)
+
+## License
+
+Copyright (C) 2026 Kyle MHB.
+
+Better Crafting is licensed under the GNU General Public License version 3 only. See [LICENSE](LICENSE).
 
 ## Credits
 
-Built by Kyle HB.
-
-Thanks to Chiri and Drathy for advice and assistance.
+Better Crafting is an original project by Kyle MHB. Thanks to Chiri and Drathy for advice and assistance.

@@ -48,7 +48,9 @@ export default class BetterCraftingPanel extends Component {
     private onDismantleCallback;
     private getSettings;
     private craftBtn;
-    private validationMsg?;
+    private statusRegion;
+    private readonly validationMessageTimers;
+    private activeDocumentDragCleanup?;
     private selectedItems;
     private splitSelectedItems;
     private normalRenderReservations;
@@ -69,6 +71,7 @@ export default class BetterCraftingPanel extends Component {
     private _inventoryRefreshTimer;
     private _inventoryRefreshQueued;
     private _inventoryWatchHandlers;
+    private _inventoryWatchPlayer;
     private activeTab;
     private normalTabBtn;
     private bulkTabBtn;
@@ -89,6 +92,10 @@ export default class BetterCraftingPanel extends Component {
     private bulkCraftBtnEl;
     private bulkSafeToggleEl;
     private bulkSafeToggleWrap;
+    private protectedItemsToggleEl;
+    private protectedItemsWarningEl;
+    private allowProtectedBulkItems;
+    private allowProtectedDismantleItems;
     private bulkScrollContent;
     private _bulkContentDirty;
     private bulkStopBtn;
@@ -99,6 +106,7 @@ export default class BetterCraftingPanel extends Component {
     private bulkProgressVerb;
     private safeCraftingEnabled;
     private lastBulkResolutionMessage?;
+    private activeBulkCalculationRecorder?;
     private destroyed;
     private dismantleExcludedIds;
     private dismantleRequiredSelection?;
@@ -210,6 +218,8 @@ export default class BetterCraftingPanel extends Component {
     private createItemsContainer;
     private makeFullWidthWrapper;
     private createSafeToggle;
+    private createProtectedItemsToggle;
+    private syncProtectedItemsToggle;
     private appendMissing;
     private addItemRow;
     private addSplitItemRow;

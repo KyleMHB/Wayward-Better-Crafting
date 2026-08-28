@@ -1,5 +1,5 @@
 {
-    "extends": "./mod-reference/definitions/tsconfig.mod.base.json",
+    "extends": "./mod-reference/wayward-types-2.15.5/tsconfig.mod.base.json",
     "compilerOptions": {
         "ignoreDeprecations": "5.0",
         "baseUrl": ".",
@@ -7,17 +7,17 @@
         "paths": {
             "@wayward/goodstream": [
                 "node_modules/@wayward/goodstream/Stream",
-                "mod-reference/definitions/node_modules/@wayward/goodstream/Stream"
+                "mod-reference/wayward-types-2.15.5/node_modules/@wayward/goodstream/Stream"
             ],
             "@wayward/goodstream/*": [
                 "node_modules/@wayward/goodstream/*",
-                "mod-reference/definitions/node_modules/@wayward/goodstream/*"
+                "mod-reference/wayward-types-2.15.5/node_modules/@wayward/goodstream/*"
             ],
             "@wayward/game/*": [
-                "mod-reference/definitions/definitions/game/*"
+                "mod-reference/wayward-types-2.15.5/definitions/game/*"
             ],
             "@wayward/utilities/*": [
-                "mod-reference/definitions/definitions/utilities/*"
+                "mod-reference/wayward-types-2.15.5/definitions/utilities/*"
             ]
         }
     },

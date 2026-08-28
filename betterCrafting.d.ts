@@ -4,6 +4,7 @@ import { ActionType } from "@wayward/game/game/entity/action/IAction";
 import type { IActionHandlerApi } from "@wayward/game/game/entity/action/IAction";
 import type Entity from "@wayward/game/game/entity/Entity";
 import { ItemType } from "@wayward/game/game/item/IItem";
+import type Player from "@wayward/game/game/entity/player/Player";
 import type { IBetterCraftingRequestStatus, IBulkActionAbortRequest, IBulkCraftRequest, ICraftApprovalResponse, ICraftSelectionRequest, IDismantleRequest } from "./src/multiplayer/BetterCraftingProtocol";
 type ActivationMode = "holdHotkeyToBypass" | "holdHotkeyToAccess";
 type ActivationHotkey = "Shift" | "Control" | "Alt";
@@ -16,6 +17,7 @@ interface IBetterCraftingGlobalData {
     debugLogging: boolean;
 }
 interface IVanillaCraftBypassPermitRequest {
+    protocolVersion?: string;
     requestId: number;
     itemType: ItemType;
     requiredItemIds: number[];
@@ -33,14 +35,15 @@ export default class BetterCrafting extends Mod {
     private nextMultiplayerRequestId;
     private readonly pendingApprovals;
     private readonly pendingVanillaBypasses;
-    private readonly serverCraftPasses;
-    private readonly serverVanillaBypassPermits;
+    private readonly serverCraftOperations;
     private readonly settingsOptionUnsubscribers;
     initializeGlobalData(data: unknown): IBetterCraftingGlobalData;
     onInitialize(): void;
     private clearSettingsOptionSubscriptions;
     onLoad(): void;
     onUnload(): void;
+    onPlayerPreRemove(_host: unknown, player: Player): Promise<void>;
+    onPlayerLeave(_host: unknown, player: Player): Promise<void>;
     private get settings();
     private normalizeSettings;
     private clearHeldHotkeyState;
@@ -74,19 +77,18 @@ export default class BetterCrafting extends Mod {
     private getPlayerFromConnection;
     private getConnectionForPlayer;
     private getEntityIdentifier;
-    private getLiveServerPass;
-    private hasLiveServerPass;
-    private rejectLivePass;
+    private getLiveServerOperation;
+    private hasLiveServerOperation;
+    private rejectLiveOperation;
+    private rejectProtocolMismatch;
     private buildCraftArgsSummary;
     private reportBlockedRemoteCraft;
     abortServerRequest(connection: any, request: IBulkActionAbortRequest): void;
     processVanillaBypassPermit(connection: any, request: IVanillaCraftBypassPermitRequest): void;
     private getVanillaCraftActionDetails;
-    private areNumberArraysEqual;
-    private consumeVanillaBypassPermit;
     private trySendVanillaBypassPermit;
     private replayApprovedVanillaBypass;
-    private consumeServerPass;
+    private consumeServerOperation;
     private ensurePanel;
     private findMatchingItems;
     private buildRecipeInventorySnapshot;
@@ -100,6 +102,7 @@ export default class BetterCrafting extends Mod {
     private waitForTurnEnd;
     private waitForActionDelayClear;
     private abortBulkCraft;
+    private abortRemoteServerOperation;
     private canUseForDismantle;
     private registerBulkInterruptHooks;
     private executeBulkCraft;

@@ -1,6 +1,11 @@
 import type { ItemType } from "@wayward/game/game/item/IItem";
 
 export type BetterCraftingRequestKind = "craft" | "bulkCraft" | "dismantle" | "vanillaBypass";
+export const BETTER_CRAFTING_PROTOCOL_VERSION = "1.8.0";
+
+export interface IBetterCraftingProtocolMessage {
+    protocolVersion?: string;
+}
 export type BetterCraftingSelectionFailureReason =
     | "missingSelection"
     | "itemUnavailable"
@@ -22,14 +27,14 @@ export interface ISelectionSlotIds {
     itemIds: number[];
 }
 
-export interface ICraftSelectionRequest {
+export interface ICraftSelectionRequest extends IBetterCraftingProtocolMessage {
     requestId: number;
     itemType: ItemType;
     slotSelections: ISelectionSlotIds[];
     baseItemId?: number;
 }
 
-export interface IBulkCraftRequest {
+export interface IBulkCraftRequest extends IBetterCraftingProtocolMessage {
     requestId: number;
     itemType: ItemType;
     quantity: number;
@@ -37,29 +42,31 @@ export interface IBulkCraftRequest {
     pinnedToolSelections: ISelectionSlotIds[];
     pinnedUsedSelections: ISelectionSlotIds[];
     unsafeCrafting: boolean;
+    allowProtectedItems: boolean;
 }
 
-export interface IDismantleRequest {
+export interface IDismantleRequest extends IBetterCraftingProtocolMessage {
     requestId: number;
     itemType: ItemType;
     targetItemIds: number[];
     requiredItemId?: number;
+    allowProtectedItems: boolean;
 }
 
-export interface ICraftApprovalResponse {
+export interface ICraftApprovalResponse extends IBetterCraftingProtocolMessage {
     requestId: number;
     kind: BetterCraftingRequestKind;
     approved: boolean;
-    passCount?: number;
+    actionCount?: number;
     message?: string;
     selectionFailure?: ISelectionFailureDetails;
 }
 
-export interface IBulkActionAbortRequest {
+export interface IBulkActionAbortRequest extends IBetterCraftingProtocolMessage {
     requestId: number;
 }
 
-export interface IBetterCraftingRequestStatus {
+export interface IBetterCraftingRequestStatus extends IBetterCraftingProtocolMessage {
     requestId: number;
     kind: BetterCraftingRequestKind;
     state: "progress" | "complete" | "error";

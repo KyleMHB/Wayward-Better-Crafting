@@ -11,12 +11,11 @@ test("blocked remote craft reports via status packet instead of server-side tran
     assert.doesNotMatch(source, /playerMessages\.send\(TranslationImpl\.generator\(message\)\)/);
 });
 
-test("multiplayer diagnostics include pass and bypass tracing for blocked craft handling", async () => {
+test("multiplayer diagnostics include operation tracing for blocked craft handling", async () => {
     const source = await readFile(new URL("../betterCrafting.ts", import.meta.url), "utf8");
 
     assert.match(source, /Evaluating remote \$\{ActionType\[actionType\]\} action on server\./);
-    assert.match(source, /No vanilla bypass permit found for player \$\{key\}\./);
-    assert.match(source, /No server pass found for player \$\{key\}\./);
+    assert.match(source, /this\.serverCraftOperations\.get\(playerKey\)/);
     assert.match(source, /Blocked remote \$\{ActionType\[diagnostics\.actionType\]\} action: \$\{diagnostics\.reason\}\./);
 });
 
@@ -29,9 +28,9 @@ test("vanilla bypass is queued for approval and replayed only after approval", a
     assert.match(source, /Blocked original vanilla craft pending bypass approval \$\{requestId\}\./);
     assert.match(source, /Replaying approved vanilla bypass \$\{approval\.requestId\}\./);
     assert.match(source, /private async replayApprovedVanillaBypass\(pendingBypass: IPendingVanillaBypass, requestId: number\): Promise<void>/);
-    assert.match(source, /Granted vanilla bypass pass \$\{request\.requestId\} to player \$\{key\}\./);
-    assert.match(source, /this\.serverCraftPasses\.set\(key, \{/);
-    assert.doesNotMatch(source, /Registered vanilla bypass permit \$\{request\.requestId\} for player \$\{key\}\./);
+    assert.match(source, /Granted vanilla bypass operation \$\{request\.requestId\} to player \$\{key\}\./);
+    assert.match(source, /this\.serverCraftOperations\.create\(/);
+    assert.doesNotMatch(source, /serverVanillaBypassPermits/);
 });
 
 test("remote multiplayer bypass intercept blocks the original craft while approval is pending", async () => {
@@ -200,12 +199,11 @@ test("bulk approval validates quantity and simulates every requested iteration",
     assert.match(source, /sessionConsumedIds = resolved\.value\.sessionConsumedIds;/);
 });
 
-test("server approvals reject live passes instead of overwriting them", async () => {
+test("server approvals reject live operations instead of overwriting them", async () => {
     const source = await readFile(new URL("../betterCrafting.ts", import.meta.url), "utf8");
 
-    assert.match(source, /private getLiveServerPass\(playerKey: number\): IServerCraftPass \| undefined \{/);
-    assert.match(source, /if \(pass\.remaining <= 0 \|\| pass\.expiresAt < Date\.now\(\)\) \{/);
-    assert.match(source, /private rejectLivePass\(/);
+    assert.match(source, /private getLiveServerOperation\(playerKey: number\): IServerCraftOperation \| undefined \{/);
+    assert.match(source, /private rejectLiveOperation\(/);
     assert.match(source, /message: "A previous crafting batch is still active\."/);
     assert.match(source, /kind: "vanillaBypass" \}, key\)\) return;/);
     assert.match(source, /kind: "craft" \}, key\)\) return;/);
@@ -213,15 +211,28 @@ test("server approvals reject live passes instead of overwriting them", async ()
     assert.match(source, /kind: "dismantle" \}, key\)\) return;/);
 });
 
-test("server pass consumption decrements and deletes exhausted passes", async () => {
+test("server action wiring consumes exact operation fingerprints", async () => {
     const source = await readFile(new URL("../betterCrafting.ts", import.meta.url), "utf8");
-    const consumeStart = source.indexOf("private consumeServerPass(");
+    const consumeStart = source.indexOf("private consumeServerOperation(");
     const consumeEnd = source.indexOf("// ── Panel management", consumeStart);
     const consumeSource = source.slice(consumeStart, consumeEnd);
 
-    assert.match(consumeSource, /pass\.remaining--;/);
-    assert.match(consumeSource, /if \(pass\.remaining <= 0\) \{[\s\S]*this\.serverCraftPasses\.delete\(key\);/);
-    assert.match(consumeSource, /const item = isItemArg\(args\[0\]\) \? args\[0\] : undefined;/);
+    assert.match(consumeSource, /this\.serverCraftOperations\.consume\(key, fingerprint\)/);
+    assert.match(consumeSource, /let fingerprint: BetterCraftingActionFingerprint \| undefined/);
+    assert.match(consumeSource, /const target = isItemArg\(args\[0\]\) \? args\[0\] : undefined;/);
+    assert.match(consumeSource, /requiredItemId: getItemId\(requiredItem\)/);
+});
+
+test("multiplayer requests and responses enforce the 1.8.0 protocol", async () => {
+    const protocolSource = await readFile(new URL("../src/multiplayer/BetterCraftingProtocol.ts", import.meta.url), "utf8");
+    const runtimeSource = await readFile(new URL("../betterCrafting.ts", import.meta.url), "utf8");
+    const dialogSource = await readFile(new URL("../src/BetterCraftingDialog.ts", import.meta.url), "utf8");
+
+    assert.match(protocolSource, /BETTER_CRAFTING_PROTOCOL_VERSION = "1\.8\.0"/);
+    assert.match(runtimeSource, /private rejectProtocolMismatch\(/);
+    assert.match(runtimeSource, /approval\.protocolVersion !== BETTER_CRAFTING_PROTOCOL_VERSION/);
+    assert.match(runtimeSource, /status\.protocolVersion !== BETTER_CRAFTING_PROTOCOL_VERSION/);
+    assert.match(dialogSource, /protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION/);
 });
 
 test("bulk approval reuses request-local matching item cache while preserving exact simulation", async () => {

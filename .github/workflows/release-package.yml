@@ -1,9 +1,10 @@
 name: Release Package
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
+  push:
+    tags:
+      - "v1.8.0"
 
 jobs:
   package:
@@ -18,12 +19,34 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Prepare Wayward Types
+        run: npm run setup:types
+
+      - name: Verify
+        run: npm run verify
+
+      - name: Build
+        run: npm run build
+
+      - name: Check Generated Artifacts
+        run: git diff --quiet
+
       - name: Stage Runtime Package
-        run: node ./scripts/stage-runtime-package.mjs
+        run: npm run package:stage
+
+      - name: Test Runtime Package
+        run: npm run package:test
+
+      - name: Create Versioned Archive
+        shell: pwsh
+        run: Compress-Archive -Path dist/package/* -DestinationPath "dist/better-crafting-${{ github.ref_name }}.zip"
 
       - name: Upload Runtime Package Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: better-crafting-runtime-package
-          path: dist/package
+          name: better-crafting-${{ github.ref_name }}
+          path: dist/better-crafting-${{ github.ref_name }}.zip
           if-no-files-found: error

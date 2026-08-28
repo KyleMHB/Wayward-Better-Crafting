@@ -9,6 +9,7 @@ import type { IDismantleDescription, IRecipe, IRecipeComponent } from "@wayward/
 import ItemSort from "@wayward/game/game/item/ItemSort";
 import { SkillType } from "@wayward/game/game/entity/skill/ISkills";
 import type Item from "@wayward/game/game/item/Item";
+import type Player from "@wayward/game/game/entity/player/Player";
 import ItemManager from "@wayward/game/game/item/ItemManager";
 import { Article } from "@wayward/game/language/ITranslation";
 import { ActionType } from "@wayward/game/game/entity/action/IAction";
@@ -47,6 +48,8 @@ import {
     SCREEN_THEME,
     SECTION_SORTS,
 } from "./dialog/theme";
+import { bindTextInputIsolation } from "./dialog/inputIsolation";
+import { BulkCalculationRecorder } from "./dialog/BulkCalculationMetrics";
 import { getItemIdSafe, getItemIds } from "./itemIdentity";
 import {
     getCraftDurabilityLoss,
@@ -54,6 +57,7 @@ import {
     getRemainingDurabilityUses,
     isItemProtected,
 } from "./itemState";
+import { BETTER_CRAFTING_PROTOCOL_VERSION } from "./multiplayer/BetterCraftingProtocol";
 import type {
     IBulkCraftRequest,
     ICraftSelectionRequest,
@@ -185,7 +189,9 @@ export default class BetterCraftingPanel extends Component {
     private onDismantleCallback: DismantleCallback;
     private getSettings: SettingsAccessor;
     private craftBtn!: Button;
-    private validationMsg?: Text;
+    private statusRegion!: Component;
+    private readonly validationMessageTimers = new Map<Text, ReturnType<typeof setTimeout>>();
+    private activeDocumentDragCleanup?: () => void;
 
     private selectedItems: Map<number, Item[]> = new Map();
     private splitSelectedItems: Map<number, INormalSplitSelection> = new Map();
@@ -217,6 +223,7 @@ export default class BetterCraftingPanel extends Component {
         onRemove: () => void;
         onUpdate: () => void;
     } | null = null;
+    private _inventoryWatchPlayer: Player | null = null;
 
     // ── Tab state ─────────────────────────────────────────────────────────────
     private activeTab: "normal" | "bulk" = "normal";
@@ -242,6 +249,10 @@ export default class BetterCraftingPanel extends Component {
     private bulkCraftBtnEl: Button | null = null;
     private bulkSafeToggleEl: CheckButton | null = null;
     private bulkSafeToggleWrap: HTMLDivElement | null = null;
+    private protectedItemsToggleEl: CheckButton | null = null;
+    private protectedItemsWarningEl: HTMLSpanElement | null = null;
+    private allowProtectedBulkItems = false;
+    private allowProtectedDismantleItems = false;
     private bulkScrollContent!: Component;
     private _bulkContentDirty = true;
     private bulkStopBtn: Button | null = null;
@@ -252,6 +263,7 @@ export default class BetterCraftingPanel extends Component {
     private bulkProgressVerb = "Crafting";
     private safeCraftingEnabled = true;
     private lastBulkResolutionMessage?: string;
+    private activeBulkCalculationRecorder?: BulkCalculationRecorder;
     private destroyed = false;
 
     private dismantleExcludedIds = new Set<number>();
@@ -386,13 +398,17 @@ export default class BetterCraftingPanel extends Component {
             }
         };
 
-        const onMouseUp = () => {
+        this.activeDocumentDragCleanup?.();
+        const cleanup = () => {
             document.removeEventListener("mousemove", onMouseMove);
             document.removeEventListener("mouseup", onMouseUp);
+            if (this.activeDocumentDragCleanup === cleanup) this.activeDocumentDragCleanup = undefined;
         };
+        const onMouseUp = () => cleanup();
 
         document.addEventListener("mousemove", onMouseMove);
         document.addEventListener("mouseup", onMouseUp);
+        this.activeDocumentDragCleanup = cleanup;
     }
 
     private isConfiguredHotkey(key: string): boolean {
@@ -1186,12 +1202,16 @@ export default class BetterCraftingPanel extends Component {
                 this.element.style.left = `${cssLeft + (ev.clientX - startX) / scale}px`;
                 this.element.style.top  = `${cssTop  + (ev.clientY - startY) / scale}px`;
             };
-            const onMouseUp = () => {
+            this.activeDocumentDragCleanup?.();
+            const cleanup = () => {
                 document.removeEventListener("mousemove", onMouseMove);
                 document.removeEventListener("mouseup",  onMouseUp);
+                if (this.activeDocumentDragCleanup === cleanup) this.activeDocumentDragCleanup = undefined;
             };
+            const onMouseUp = () => cleanup();
             document.addEventListener("mousemove", onMouseMove);
             document.addEventListener("mouseup",   onMouseUp);
+            this.activeDocumentDragCleanup = cleanup;
         });
 
         // ── Tab bar ───────────────────────────────────────────────────────────
@@ -1230,6 +1250,14 @@ export default class BetterCraftingPanel extends Component {
         this.craftFrame = new Component();
         this.craftFrame.classes.add("bc-craft-frame");
         this.append(this.craftFrame);
+
+        this.statusRegion = new Component();
+        this.statusRegion.classes.add("bc-status-region");
+        this.statusRegion.style.set("display", "flex");
+        this.statusRegion.style.set("flex-direction", "column");
+        this.statusRegion.style.set("flex-shrink", "0");
+        this.statusRegion.style.set("padding", "0 10px");
+        this.append(this.statusRegion);
 
         const rightResizeHandle = document.createElement("div");
         rightResizeHandle.className = "bc-resize-handle bc-resize-handle-right";
@@ -1387,6 +1415,8 @@ export default class BetterCraftingPanel extends Component {
         });
         this.bulkFooter.append(this.bulkSafeToggleWrap);
 
+        this.bulkFooter.append(this.createProtectedItemsToggle());
+
         this.bulkCraftBtnEl = new Button();
         this.bulkCraftBtnEl.classes.add("button-block", "better-crafting-craft-btn", "bc-craft-disabled");
         this.bulkCraftBtnEl.setText(TranslationImpl.generator("Bulk Craft"));
@@ -1436,6 +1466,7 @@ export default class BetterCraftingPanel extends Component {
         document.removeEventListener("keydown", this._onShiftDown);
         document.removeEventListener("keyup", this._onShiftUp);
         window.removeEventListener("blur", this._onBlur);
+        this.activeDocumentDragCleanup?.();
         this._unsubscribeInventoryWatch();
         if (this._inventoryRefreshTimer !== null) {
             clearTimeout(this._inventoryRefreshTimer);
@@ -1456,6 +1487,8 @@ export default class BetterCraftingPanel extends Component {
         }
         this._sectionResizeObserver?.disconnect();
         this._sectionResizeObserver = undefined;
+        for (const timeout of this.validationMessageTimers.values()) clearTimeout(timeout);
+        this.validationMessageTimers.clear();
     }
 
     private clearSectionFilterStates(): void {
@@ -1484,6 +1517,7 @@ export default class BetterCraftingPanel extends Component {
         this.bulkPreserveDurabilityBySlot.clear();
         this.bulkPinnedToolSelections.clear();
         this.bulkPinnedUsedSelections.clear();
+        this.allowProtectedBulkItems = false;
         this._lastBulkItemType = 0;
         this.bulkQuantity = 1;
         if (this.bulkQtyInputEl) this.bulkQtyInputEl.value = "1";
@@ -1496,6 +1530,8 @@ export default class BetterCraftingPanel extends Component {
         this.dismantleSelectedItemType = undefined;
         this.dismantleTargetsManuallyEdited = false;
         this.preserveDismantleRequiredDurability = true;
+        this.allowProtectedDismantleItems = false;
+        this.syncProtectedItemsToggle();
     }
 
     private canAccessElements(): boolean {
@@ -1506,25 +1542,28 @@ export default class BetterCraftingPanel extends Component {
 
     private _subscribeInventoryWatch(): void {
         if (this._inventoryWatchHandlers || !localPlayer) return;
+        const player = localPlayer;
 
         const onAdd    = () => this.scheduleInventoryRefresh();
         const onRemove = () => this.scheduleInventoryRefresh();
         const onUpdate = () => this.scheduleInventoryRefresh();
 
-        localPlayer.event.subscribe("inventoryItemAdd",    onAdd);
-        localPlayer.event.subscribe("inventoryItemRemove", onRemove);
-        localPlayer.event.subscribe("inventoryItemUpdate", onUpdate);
+        player.event.subscribe("inventoryItemAdd",    onAdd);
+        player.event.subscribe("inventoryItemRemove", onRemove);
+        player.event.subscribe("inventoryItemUpdate", onUpdate);
 
         this._inventoryWatchHandlers = { onAdd, onRemove, onUpdate };
+        this._inventoryWatchPlayer = player;
     }
 
     private _unsubscribeInventoryWatch(): void {
-        if (!this._inventoryWatchHandlers || !localPlayer) return;
+        if (!this._inventoryWatchHandlers || !this._inventoryWatchPlayer) return;
         const { onAdd, onRemove, onUpdate } = this._inventoryWatchHandlers;
-        localPlayer.event.unsubscribe("inventoryItemAdd",    onAdd);
-        localPlayer.event.unsubscribe("inventoryItemRemove", onRemove);
-        localPlayer.event.unsubscribe("inventoryItemUpdate", onUpdate);
+        this._inventoryWatchPlayer.event.unsubscribe("inventoryItemAdd",    onAdd);
+        this._inventoryWatchPlayer.event.unsubscribe("inventoryItemRemove", onRemove);
+        this._inventoryWatchPlayer.event.unsubscribe("inventoryItemUpdate", onUpdate);
         this._inventoryWatchHandlers = null;
+        this._inventoryWatchPlayer = null;
     }
 
     private scheduleInventoryRefresh(): void {
@@ -1824,6 +1863,7 @@ export default class BetterCraftingPanel extends Component {
         }
 
         return {
+            protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION,
             requestId,
             itemType: this.itemType,
             slotSelections,
@@ -1931,6 +1971,7 @@ export default class BetterCraftingPanel extends Component {
         }
 
         return {
+            protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION,
             requestId,
             itemType: this.itemType,
             quantity,
@@ -1944,6 +1985,7 @@ export default class BetterCraftingPanel extends Component {
                 itemIds: items.map(getItemId).filter((id): id is number => id !== undefined),
             })),
             unsafeCrafting: !this.safeCraftingEnabled,
+            allowProtectedItems: this.allowProtectedBulkItems,
         };
     }
 
@@ -1977,10 +2019,12 @@ export default class BetterCraftingPanel extends Component {
         }
 
         return {
+            protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION,
             requestId,
             itemType: this.dismantleSelectedItemType,
             targetItemIds,
             requiredItemId,
+            allowProtectedItems: this.allowProtectedDismantleItems,
         };
     }
 
@@ -3018,6 +3062,54 @@ export default class BetterCraftingPanel extends Component {
         return wrapper;
     }
 
+    private createProtectedItemsToggle(): HTMLDivElement {
+        const wrapper = document.createElement("div");
+        wrapper.style.cssText = "display:flex;align-items:center;gap:4px;flex-wrap:wrap;background:transparent;padding:0;border:0;";
+
+        const label = document.createElement("span");
+        label.textContent = "Allow protected items";
+        label.style.cssText = "font-weight:bold;color:#d59a72;";
+        wrapper.appendChild(label);
+
+        const toggle = new CheckButton();
+        toggle.setChecked(false, false);
+        toggle.style.set("background", "transparent");
+        toggle.style.set("border", "none");
+        toggle.style.set("padding", "0");
+        toggle.style.set("margin", "0");
+        toggle.event.subscribe("toggle", (_: unknown, checked: boolean) => {
+            if (this.panelMode === "dismantle") {
+                this.allowProtectedDismantleItems = checked;
+                this.dismantleTargetsManuallyEdited = false;
+                this.buildDismantleContent(false);
+            } else {
+                this.allowProtectedBulkItems = checked;
+                this.bulkExcludedIds.clear();
+                this.buildBulkContent(false, true);
+            }
+            this.syncProtectedItemsToggle();
+        });
+        this.protectedItemsToggleEl = toggle;
+        wrapper.appendChild(toggle.element);
+
+        const warning = document.createElement("span");
+        warning.textContent = "Protected items may be consumed or destroyed.";
+        warning.style.cssText = "display:none;color:#ff8a72;font-size:0.82em;font-weight:bold;";
+        this.protectedItemsWarningEl = warning;
+        wrapper.appendChild(warning);
+        return wrapper;
+    }
+
+    private syncProtectedItemsToggle(): void {
+        const enabled = this.panelMode === "dismantle"
+            ? this.allowProtectedDismantleItems
+            : this.allowProtectedBulkItems;
+        this.protectedItemsToggleEl?.setChecked(enabled, false);
+        if (this.protectedItemsWarningEl) {
+            this.protectedItemsWarningEl.style.display = enabled ? "" : "none";
+        }
+    }
+
     private appendMissing(parent: Component) {
         const missing = new Text();
         missing.setText(TranslationImpl.generator("  \u2717 None in inventory"));
@@ -3333,6 +3425,7 @@ export default class BetterCraftingPanel extends Component {
      * longer have items, resets the quantity to 1, and redraws all sections.
      */
     private buildBulkContent(preserveScroll = false, preserveQuantity = false): void {
+        this.syncProtectedItemsToggle();
         this.debugLog("BuildBulkContent", {
             preserveScroll,
             preserveQuantity,
@@ -3404,6 +3497,7 @@ export default class BetterCraftingPanel extends Component {
     }
 
     private buildDismantleContent(preserveScroll = false): void {
+        this.syncProtectedItemsToggle();
         this.debugLog("BuildDismantleContent", {
             preserveScroll,
             itemType: this.dismantleSelectedItemType,
@@ -3566,13 +3660,17 @@ export default class BetterCraftingPanel extends Component {
         const items = this.findMatchingItems(itemType);
         const visibleItems = this.getFilteredSortedSectionItems("dismantle", -1, "consumed", items);
         if (this.shouldReselectSection("dismantle", -1, "consumed") && !this.dismantleTargetsManuallyEdited) {
-            const eligibleVisibleItems = visibleItems.filter(item => !isItemProtected(item) && !this.isReservedDismantleRequiredItem(item));
+            const eligibleVisibleItems = visibleItems.filter(item =>
+                (this.allowProtectedDismantleItems || !isItemProtected(item))
+                && !this.isReservedDismantleRequiredItem(item));
             const includedIds = new Set(eligibleVisibleItems.slice(0, this.bulkQuantity).map(item => getItemId(item)).filter((id): id is number => id !== undefined));
             this.dismantleExcludedIds.clear();
             for (const item of items) {
                 const itemId = getItemId(item);
                 if (itemId === undefined) continue;
-                if (isItemProtected(item) || this.isReservedDismantleRequiredItem(item) || !includedIds.has(itemId)) {
+                if ((!this.allowProtectedDismantleItems && isItemProtected(item))
+                    || this.isReservedDismantleRequiredItem(item)
+                    || !includedIds.has(itemId)) {
                     this.dismantleExcludedIds.add(itemId);
                 }
             }
@@ -3601,7 +3699,8 @@ export default class BetterCraftingPanel extends Component {
     private addDismantleRequiredRow(parent: Component, item: Item): void {
         const qualityColor = getQualityColor(item.quality);
         const selected = () => this.dismantleRequiredSelection === item;
-        const disabled = this.isIncludedDismantleTargetItem(item) && !selected();
+        const disabled = (!this.allowProtectedDismantleItems && isItemProtected(item))
+            || (this.isIncludedDismantleTargetItem(item) && !selected());
         const borderBase = `1px solid ${qualityColor}33`;
         const borderHover = `1px solid ${qualityColor}77`;
         const borderSelected = `1px solid ${qualityColor}`;
@@ -3789,7 +3888,7 @@ export default class BetterCraftingPanel extends Component {
         const itemId = getItemId(item);
         const qualityColor = getQualityColor(item.quality);
         const lockedByRequired = this.isReservedDismantleRequiredItem(item);
-        const locked = isItemProtected(item) || lockedByRequired;
+        const locked = (!this.allowProtectedDismantleItems && isItemProtected(item)) || lockedByRequired;
         if (locked && itemId !== undefined) this.dismantleExcludedIds.add(itemId);
 
         const row = this.createSelectionRow(item, qualityColor, locked);
@@ -4114,7 +4213,7 @@ export default class BetterCraftingPanel extends Component {
             const candidates = this.getFilteredSortedSectionItems("bulk", slotIndex, semantic, this.findMatchingItems(type)).filter(item => {
                 const itemId = getItemId(item);
                 return itemId !== undefined
-                    && !isItemProtected(item)
+                    && (this.allowProtectedBulkItems || !isItemProtected(item))
                     && (semantic !== "used" || !(this.bulkExcludedIds.get(slotIndex)?.has(itemId) ?? false));
             });
             const forceTopVisible = current.length === 0
@@ -4154,8 +4253,7 @@ export default class BetterCraftingPanel extends Component {
         const itemId = getItemId(item);
         const reservedRole = this.getBulkReservedNonconsumedRole(item);
 
-        // Protected items are excluded by default and cannot be un-excluded.
-        const autoExcluded = isItemProtected(item);
+        const autoExcluded = !this.allowProtectedBulkItems && isItemProtected(item);
         if (autoExcluded) {
             const excludedSet = this.bulkExcludedIds.get(slotIndex) ?? new Set<number>();
             if (itemId !== undefined) {
@@ -4614,6 +4712,9 @@ export default class BetterCraftingPanel extends Component {
     private computeBulkLimits(): { staminaMax: number; materialMax: number; durabilityMax: number } {
         if (!this.recipe || !localPlayer?.island) return { staminaMax: 0, materialMax: 0, durabilityMax: 0 };
 
+        const recorder = this.debugLoggingEnabled ? new BulkCalculationRecorder() : undefined;
+        this.activeBulkCalculationRecorder = recorder;
+
         const staminaCost = getCraftStaminaCost(this.recipe.level);
         const currentStamina = this.getCurrentStamina();
         const staminaMax = !this.safeCraftingEnabled
@@ -4645,6 +4746,17 @@ export default class BetterCraftingPanel extends Component {
         }
 
         if (materialMax === 0) durabilityMax = 0;
+        if (recorder) {
+            const uniqueCandidateIds = new Set<number>();
+            for (const candidates of candidateCache.values()) {
+                for (const item of candidates) {
+                    const itemId = getItemId(item);
+                    if (itemId !== undefined) uniqueCandidateIds.add(itemId);
+                }
+            }
+            this.debugLog("BulkCalculationMetrics", recorder.finish(uniqueCandidateIds.size));
+        }
+        this.activeBulkCalculationRecorder = undefined;
         return { staminaMax, materialMax, durabilityMax };
     }
 
@@ -4757,7 +4869,9 @@ export default class BetterCraftingPanel extends Component {
 
         for (const item of this.findMatchingItems(this.dismantleSelectedItemType)) {
             const itemId = getItemId(item);
-            if (itemId !== undefined && !this.dismantleExcludedIds.has(itemId) && !isItemProtected(item)) {
+            if (itemId !== undefined
+                && !this.dismantleExcludedIds.has(itemId)
+                && (this.allowProtectedDismantleItems || !isItemProtected(item))) {
                 includedIds.add(itemId);
             }
         }
@@ -4776,7 +4890,7 @@ export default class BetterCraftingPanel extends Component {
         return this.getFilteredSortedSectionItems("dismantle", -1, "consumed", this.findMatchingItems(this.dismantleSelectedItemType)).filter(item => {
             const itemId = getItemId(item);
             return !this.isReservedDismantleRequiredItem(item)
-                && !isItemProtected(item)
+                && (this.allowProtectedDismantleItems || !isItemProtected(item))
                 && (itemId === undefined || !this.dismantleExcludedIds.has(itemId));
         });
     }
@@ -5000,7 +5114,7 @@ export default class BetterCraftingPanel extends Component {
                     return itemId !== undefined
                         && !excludedIds.has(itemId)
                         && !reservedIds.has(itemId)
-                        && !isItemProtected(item);
+                        && (this.allowProtectedBulkItems || !isItemProtected(item));
                 });
                 const candidateMap = new Map<number, Item>();
                 for (const candidate of candidates) {
@@ -5034,7 +5148,7 @@ export default class BetterCraftingPanel extends Component {
                 return itemId !== undefined
                     && !excludedIds.has(itemId)
                     && !reservedIds.has(itemId)
-                    && !isItemProtected(item);
+                    && (this.allowProtectedBulkItems || !isItemProtected(item));
             });
             const candidateMap = new Map<number, Item>();
             for (const candidate of candidates) {
@@ -5120,6 +5234,7 @@ export default class BetterCraftingPanel extends Component {
             picked: Item[],
             nextToolSlotIndex: number,
         ): boolean => {
+            this.activeBulkCalculationRecorder?.recordRecursionNode();
             if (picked.length >= requiredAmount) {
                 slotSelections.set(slotIndex, [...picked]);
                 const resolved = resolveToolSlots(nextToolSlotIndex);
@@ -5147,6 +5262,7 @@ export default class BetterCraftingPanel extends Component {
         };
 
         const resolveToolSlots = (toolSlotPosition: number): boolean => {
+            this.activeBulkCalculationRecorder?.recordRecursionNode();
             if (toolSlotPosition >= toolSlots.length) return true;
 
             const slotIndex = toolSlots[toolSlotPosition];
@@ -5268,7 +5384,7 @@ export default class BetterCraftingPanel extends Component {
             return itemId !== undefined
                 && !excludedIds.has(itemId)
                 && !reservedIds.has(itemId)
-                && !isItemProtected(item);
+                && (this.allowProtectedBulkItems || !isItemProtected(item));
         });
     }
 
@@ -5284,10 +5400,14 @@ export default class BetterCraftingPanel extends Component {
     ): Item[] {
         const key = `${slotIndex}:${semantic}:${type}`;
         const cached = cache.get(key);
-        if (cached) return cached;
+        if (cached) {
+            this.activeBulkCalculationRecorder?.recordCandidateLookup(cached.length, true);
+            return cached;
+        }
 
         const candidates = this.getFilteredSortedSectionItems("bulk", slotIndex, semantic, this.findMatchingItems(type));
         cache.set(key, candidates);
+        this.activeBulkCalculationRecorder?.recordCandidateLookup(candidates.length, false);
         return candidates;
     }
 
@@ -5686,6 +5806,7 @@ export default class BetterCraftingPanel extends Component {
         filter.type = "search";
         filter.placeholder = "Filter";
         filter.value = state.filterText;
+        bindTextInputIsolation(filter);
         filter.addEventListener("input", () => {
             state.filterText = filter.value;
             if (state.debounceTimer !== null) clearTimeout(state.debounceTimer);
@@ -5835,20 +5956,19 @@ export default class BetterCraftingPanel extends Component {
 
     private showValidationError(msg: string) {
         if (!this.canAccessElements()) return;
-        if (this.validationMsg) this.validationMsg.remove();
-        this.validationMsg = new Text();
-        this.validationMsg.setText(TranslationImpl.generator(msg));
-        this.validationMsg.style.set("color", "#ff6666");
-        this.validationMsg.style.set("padding", "6px 10px");
-        this.validationMsg.style.set("margin-top", "4px");
-        this.validationMsg.style.set("border-left", "3px solid #ff4444");
-        this.validationMsg.style.set("background", "rgba(255,68,68,0.08)");
-        this.normalScrollInner.append(this.validationMsg);
-        setTimeout(() => {
-            if (!this.canAccessElements()) return;
-            this.validationMsg?.remove();
-            this.validationMsg = undefined;
+        const message = new Text();
+        message.setText(TranslationImpl.generator(msg));
+        message.style.set("color", "#ff6666");
+        message.style.set("padding", "6px 10px");
+        message.style.set("margin-top", "4px");
+        message.style.set("border-left", "3px solid #ff4444");
+        message.style.set("background", "rgba(255,68,68,0.08)");
+        this.statusRegion.append(message);
+        const timeout = setTimeout(() => {
+            message.remove();
+            this.validationMessageTimers.delete(message);
         }, 3000);
+        this.validationMessageTimers.set(message, timeout);
     }
 }
 

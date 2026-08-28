@@ -1,11 +1,14 @@
 {
-  "version": "1.7.6",
+  "version": "1.8.0",
   "scripts": {
+    "setup:types": "node ./scripts/setup-wayward-types.mjs",
     "sync:version": "node ./scripts/sync-version.mjs",
-    "build": "npm run sync:version && node ./scripts/run-tsc.mjs --build --force --pretty tsconfig.json",
-    "typecheck": "node ./scripts/run-tsc.mjs -p tsconfig.typecheck.json",
+    "build": "npm run setup:types && npm run sync:version && node ./scripts/run-tsc.mjs --build --force --pretty tsconfig.json",
+    "typecheck": "npm run setup:types && node ./scripts/run-tsc.mjs -p tsconfig.typecheck.json",
     "test": "node --test tests/*.test.mjs",
     "verify": "npm run sync:version && npm run typecheck && npm run test",
+    "package:stage": "npm run setup:types && node ./scripts/stage-runtime-package.mjs",
+    "package:test": "node ./scripts/verify-staged-package.mjs",
     "deploy": "npm run build && node ./scripts/deploy-mod.mjs"
   },
   "devDependencies": {
