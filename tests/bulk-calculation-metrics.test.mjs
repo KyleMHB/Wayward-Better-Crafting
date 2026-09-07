@@ -3,10 +3,11 @@ import test from "node:test";
 import { loadTypeScriptModule } from "./load-typescript-module.mjs";
 
 const {
+    BULK_CALCULATION_P95_INVESTIGATION_MS,
     BulkCalculationRecorder,
     countNormalizedCandidates,
     percentile95,
-} = loadTypeScriptModule(new URL("../src/dialog/BulkCalculationMetrics.ts", import.meta.url));
+} = loadTypeScriptModule(new URL("../src/crafting/BulkCalculationMetrics.ts", import.meta.url));
 
 function createFixture(size) {
     return Array.from({ length: size }, (_, index) => ({
@@ -42,4 +43,5 @@ test("bulk calculation recorder reports timing, recursion, and cache hit rate", 
         cacheHitRate: 0.5,
     });
     assert.equal(percentile95([10, 20, 30, 40, 50]), 50);
+    assert.equal(BULK_CALCULATION_P95_INVESTIGATION_MS, 50);
 });

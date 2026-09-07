@@ -101,6 +101,18 @@ test("dialog sort helpers expose quality color fallback and direction-aware comp
     assert.equal(Math.sign(sort.compareQuality({ quality: 6 }, { quality: 2 }, 0)), 1);
 });
 
+test("dialog themes preserve normal gold, bulk blue, and dismantle neutral identities", async () => {
+    const { theme } = await loadDialogModules();
+
+    assert.deepEqual({ ...theme.SCREEN_THEME.normal }, {
+        title: "#d4c89a", body: "#9a8860", accent: "#c0b080", strong: "#d4c89a", muted: "#7a6850", unsafe: "#c0b080",
+    });
+    assert.deepEqual({ ...theme.SCREEN_THEME.bulk }, {
+        title: "#a8d0ef", body: "#8ab8d8", accent: "#c3def3", strong: "#c3def3", muted: "#78aace", unsafe: "#8ab8d8",
+    });
+    assert.equal(theme.SCREEN_THEME.dismantle.accent, "#f0c8bb");
+});
+
 test("dialog selection helpers repair split selections without duplicate consumed and used ids", async () => {
     const { selection } = await loadDialogModules();
     const getId = item => item?.id;

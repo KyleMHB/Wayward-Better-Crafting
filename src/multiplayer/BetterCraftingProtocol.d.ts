@@ -1,6 +1,7 @@
 import type { ItemType } from "@wayward/game/game/item/IItem";
 export type BetterCraftingRequestKind = "craft" | "bulkCraft" | "dismantle" | "vanillaBypass";
-export declare const BETTER_CRAFTING_PROTOCOL_VERSION = "1.8.0";
+export declare const BETTER_CRAFTING_PROTOCOL_VERSION = "1.9.0";
+export declare function isCompatibleBetterCraftingProtocolVersion(value: unknown): boolean;
 export interface IBetterCraftingProtocolMessage {
     protocolVersion?: string;
 }
@@ -16,6 +17,11 @@ export interface ISelectionSlotIds {
     slotIndex: number;
     itemIds: number[];
 }
+export interface IBulkCandidateOrderEntry {
+    slotIndex: number;
+    semantic: "base" | "consumed" | "used" | "tool";
+    itemIds: number[];
+}
 export interface ICraftSelectionRequest extends IBetterCraftingProtocolMessage {
     requestId: number;
     itemType: ItemType;
@@ -29,9 +35,11 @@ export interface IBulkCraftRequest extends IBetterCraftingProtocolMessage {
     excludedIds: number[];
     pinnedToolSelections: ISelectionSlotIds[];
     pinnedUsedSelections: ISelectionSlotIds[];
+    candidateOrder: IBulkCandidateOrderEntry[];
     unsafeCrafting: boolean;
     allowProtectedItems: boolean;
 }
+export declare function isValidBulkCraftRequestPayload(value: unknown, componentCount: number): value is IBulkCraftRequest;
 export interface IDismantleRequest extends IBetterCraftingProtocolMessage {
     requestId: number;
     itemType: ItemType;
@@ -39,6 +47,7 @@ export interface IDismantleRequest extends IBetterCraftingProtocolMessage {
     requiredItemId?: number;
     allowProtectedItems: boolean;
 }
+export declare function isValidDismantleRequestPayload(value: unknown): value is IDismantleRequest;
 export interface ICraftApprovalResponse extends IBetterCraftingProtocolMessage {
     requestId: number;
     kind: BetterCraftingRequestKind;

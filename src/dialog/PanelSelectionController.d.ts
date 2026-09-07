@@ -1,0 +1,35 @@
+import { SelectionSession, type ISelectionInventory, type ISelectionSessionSnapshot, type SelectionSemantic, type SelectionView } from "./SelectionSession";
+import type { IBulkCraftRequest, ICraftSelectionRequest, IDismantleRequest, ISelectionFailureDetails } from "../multiplayer/BetterCraftingProtocol";
+export declare class PanelSelectionController {
+    private readonly session;
+    private readonly render;
+    constructor(session?: SelectionSession, render?: (snapshot: ISelectionSessionSnapshot) => void);
+    snapshot(): ISelectionSessionSnapshot;
+    configureCraft(itemType: number, components: ISelectionInventory["components"], baseItemTypeOrGroup?: number): void;
+    configureBulk(itemType: number, quantity?: number): void;
+    configureDismantle(itemType: number, quantity?: number): void;
+    setMode(mode: ISelectionSessionSnapshot["mode"]): void;
+    setActiveTab(tab: ISelectionSessionSnapshot["activeTab"]): void;
+    setNormalSelection(slotIndex: number, semantic: SelectionSemantic, itemIds: readonly number[]): void;
+    setBulkExcluded(slotIndex: number, itemIds: readonly number[]): void;
+    setBulkPinnedSelection(slotIndex: number, semantic: "used" | "tool", itemIds: readonly number[]): void;
+    setBulkPreserveDurability(slotIndex: number, preserve: boolean): void;
+    setBulkQuantity(quantity: number): void;
+    setSafeCrafting(enabled: boolean): void;
+    setAllowProtectedBulkItems(allow: boolean): void;
+    setBulkResolutionFailure(message: string | undefined): void;
+    setDismantleTargets(itemIds: readonly number[], manuallyEdited?: boolean): void;
+    setDismantleExcluded(itemIds: readonly number[]): void;
+    setDismantleRequiredSelection(itemId: number | undefined): void;
+    setPreserveDismantleRequiredDurability(preserve: boolean): void;
+    setAllowProtectedDismantleItems(allow: boolean): void;
+    setFilter(view: SelectionView, slotIndex: number, semantic: SelectionSemantic, filterText: string): void;
+    setSort(view: SelectionView, slotIndex: number, semantic: SelectionSemantic, sort: number, sortDirection: number): void;
+    setSortDirection(view: SelectionView, slotIndex: number, semantic: SelectionSemantic, sortDirection: number): void;
+    serializeCraft(requestId: number): ICraftSelectionRequest | ISelectionFailureDetails;
+    serializeBulk(requestId: number, quantity?: number): IBulkCraftRequest | ISelectionFailureDetails;
+    serializeDismantle(requestId: number, quantity?: number): IDismantleRequest | ISelectionFailureDetails;
+    refresh(inventory: ISelectionInventory): ISelectionSessionSnapshot;
+    reset(): void;
+    private transition;
+}

@@ -14,7 +14,7 @@ git diff --exit-code
 
 The commands automatically acquire WaywardGame/types commit `257c6ea6cb41ace337394b58026b4a624e785a11` and verify version 2.15.5-beta.
 
-Local automated result on 2026-08-28: Passed. TypeScript typecheck completed without errors, 65 tests passed, generated artifacts were stable across a forced rebuild, and the staged package matched its 17-file runtime allowlist.
+Local automated result on 2026-09-07: Passed. Version synchronization completed at 1.9.0, TypeScript typecheck completed without errors, all 87 tests passed, the forced build completed, and the staged package matched its 28-file runtime allowlist for Better Crafting 1.9.0 and Wayward 2.15.5-beta. A second forced build produced no unstaged generated-artifact diff, and the staged patch passed Git's whitespace check.
 
 Automated coverage must confirm:
 
@@ -26,6 +26,16 @@ Automated coverage must confirm:
 - runtime package allowlisting and synchronized versions;
 - clean generated JavaScript and declarations.
 
+The executable architecture seams cover:
+
+- client and server operation lifecycles, approval gating, cancellation, bypass scope, expiry, and idempotent cleanup;
+- shared bulk selection and complete ordered planning for UI and server adapters;
+- server request planning for normal, bulk, dismantle, and vanilla-bypass authority;
+- DOM-free normal, bulk, and dismantle selection-session transitions, structured section identity, and serialization;
+- panel presentation, runtime binding, and interaction translation;
+- composition-root packet, action-hook, interruption, and cleanup behavior;
+- multiplayer wire protocol 1.9.0 compatibility and payload validation.
+
 ## Performance fixtures
 
 Bulk feasibility fixtures cover normalized inventories of 100, 500, and 2,000 items with overlapping groups and reusable-tool candidates. When diagnostics are enabled, record elapsed time, candidate count, recursion nodes, and cache-hit rate.
@@ -34,7 +44,7 @@ Investigate when the 95th percentile of an in-game bulk recalculation exceeds 50
 
 ## Manual Wayward 2.15.5-beta matrix
 
-Record each row as Passed, Failed, or Blocked before release.
+Every scenario below is unverified. Record each applicable row as Passed, Failed, or Blocked after running it in Wayward; `Not run` does not count as acceptance evidence.
 
 | Scenario | Single-player | Host | Remote client | Result / notes |
 | --- | --- | --- | --- | --- |
