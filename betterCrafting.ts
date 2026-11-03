@@ -24,6 +24,7 @@ import ServerPacket from "@wayward/game/multiplayer/packets/ServerPacket";
 import TabMods from "@wayward/game/ui/screen/screens/menu/menus/options/TabMods";
 import ChoiceList, { Choice } from "@wayward/game/ui/component/ChoiceList";
 import { CheckButton } from "@wayward/game/ui/component/CheckButton";
+import Divider from "@wayward/game/ui/component/Divider";
 import TranslationImpl from "@wayward/game/language/impl/TranslationImpl";
 import {
     buildCraftExecutionPayload,
@@ -560,6 +561,13 @@ export default class BetterCrafting extends Mod {
 
             diagnosticsRow.appendChild(diagnosticsTextWrap);
             container.appendChild(diagnosticsRow);
+
+            const divider = new Divider().appendTo(component);
+            divider.attributes.set("role", "separator");
+            divider.element.style.borderTop = "1px solid rgba(255, 255, 255, 0.35)";
+            divider.element.style.marginTop = "var(--gap, 16px)";
+            divider.element.style.marginBottom = "var(--gap, 16px)";
+            container.style.paddingBottom = "var(--gap, 16px)";
 
         });
     }

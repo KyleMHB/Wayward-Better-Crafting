@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-10-06 - 1.8.1
+
+### Fixed
+
+- Added a divider and bottom spacing to separate Better Crafting settings from the next mod.
+
+
 ## 2026-08-28 - 1.8.0
 
 ### Added

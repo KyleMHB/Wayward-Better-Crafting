@@ -1,5 +1,7 @@
 [h1]Description[/h1]
-[b]Better Crafting 1.8.0[/b] gives you direct control over Wayward crafting and dismantling. Choose the exact ingredients, tools, base items, required items, and dismantle targets you want to use, or prepare larger batches with built-in safety controls.
+[b]Better Crafting 1.8.1[/b] gives you direct control over Wayward crafting and dismantling. Choose the exact ingredients, tools, base items, required items, and dismantle targets you want to use, or prepare larger batches with built-in safety controls.
+
+[b]Mod version:[/b] 1.8.1
 
 [h1]Features[/h1]
 [list]
@@ -52,7 +54,7 @@ The Safe and Allow protected items controls are inside the crafting dialog and a
 [h1]Compatibility, Load Order, Multiplayer, and Save Safety[/h1]
 [list]
 [*][b]Game version:[/b] Wayward 2.15.5-beta only.
-[*][b]Multiplayer:[/b] Better Crafting 1.8.0 must be installed on the server and every client. The 1.7.x multiplayer protocol is not supported.
+[*][b]Multiplayer:[/b] Better Crafting 1.8.1 must be installed on the server and every client. The 1.7.x multiplayer protocol is not supported.
 [*][b]Save safety:[/b] The mod is marked unloadable and does not add persistent save data for its protected-item controls.
 [*][b]Compatibility:[/b] Mods that replace Wayward's crafting prompt or the same crafting and dismantling action hooks may conflict and should be tested separately.
 [/list]
@@ -62,14 +64,11 @@ Better Crafting is an original project by Kyle MHB.
 
 Thanks to Chiri and Drathy for advice and assistance.
 
-[h1]License and Forking Policy[/h1]
+[h1]License[/h1]
 Copyright (C) 2026 Kyle MHB.
 
 Better Crafting is licensed under the GNU General Public License version 3 only. Commercial use is allowed. Distributed modified versions must remain under GPLv3 and make corresponding source available as required by the license.
 
-If your fork primarily consists of bug fixes or feature additions that align with the core vision of this mod, I reserve the right to request that your changes be submitted as a Pull Request to my existing codebase rather than being published as a completely separate standalone release.
-
-This is a project request, not an additional GPLv3 restriction.
 
 [h1]Links[/h1]
 Support me on Ko-fi.
@@ -81,4 +80,6 @@ Support me on Ko-fi.
 [*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3701391059]Better Crafting on Steam Workshop[/url]
 [*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3155748803]Useful Chests[/url]
 [*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3155572127]Useful Backpacks and Wheelbarrows[/url]
+[*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3814519170]Useful Boats[/url]
+[*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3814545025]Better Storage[/url]
 [/list]

@@ -54,3 +54,17 @@ Record each row as Passed, Failed, or Blocked before release.
 ## Release gate
 
 All automated checks and every applicable manual row must be Passed. A Failed or Blocked multiplayer, unload, packaging, or protected-item scenario prevents publication.
+
+## Settings section divider
+
+Updated through 1.8.1 on 2026-10-06.
+
+Preconditions: restart Wayward with Better Crafting enabled and another mod with settings immediately after it. Record the display scaling.
+
+Open Options > Mods and scroll to the last Better Crafting setting. Confirm a visible divider and gap before the next mod heading. Close and reopen options twice; confirm there is one divider each time and the existing controls still work.
+
+Expected: the final control does not touch the next mod heading, and settings behavior remains unchanged.
+
+Status: Pending in-game. The typecheck, 65 automated tests, build, and 17-file staged package check passed on 2026-10-06 for 1.8.1. These checks do not render the native game layout.
+
+Cleanup: restore the original enabled mods and display scaling.

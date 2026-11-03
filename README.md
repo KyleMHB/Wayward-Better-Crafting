@@ -72,7 +72,7 @@ Useful commands:
 - `node ./scripts/stage-runtime-package.mjs` prepares the runtime-only package.
 - `npm run deploy` deploys to a configured local Wayward install.
 
-See [TESTING.md](TESTING.md) for the release acceptance matrix and [PROJECT.md](PROJECT.md) for project boundaries.
+See [TESTING.md](TESTING.md) for the release acceptance matrix.
 
 ## Contributing
 
@@ -85,6 +85,10 @@ Issues, fixes, tests, and feature proposals are welcome. Keep changes focused, p
 - [Useful Chests](https://steamcommunity.com/sharedfiles/filedetails/?id=3155748803)
 - [Useful Backpacks and Wheelbarrows](https://steamcommunity.com/sharedfiles/filedetails/?id=3155572127)
 - [Support Kyle on Ko-fi](https://ko-fi.com/I7L525WMJ6)
+
+- [Useful Boats](https://steamcommunity.com/sharedfiles/filedetails/?id=3814519170)
+
+- [Better Storage](https://steamcommunity.com/sharedfiles/filedetails/?id=3814545025)
 
 ## License
 
