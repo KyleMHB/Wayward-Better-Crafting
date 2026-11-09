@@ -2,7 +2,7 @@
 
 ## Automated validation
 
-Run from a clean clone with Node.js 20 or newer, npm, and Git:
+Run from a clean clone with Node.js 22 or newer, npm, and Git:
 
 ```powershell
 npm ci

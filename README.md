@@ -49,7 +49,7 @@ The server and every client must run Better Crafting 1.8.0. The 1.7.x protocol i
 
 Requirements:
 
-- Node.js 20 or newer
+- Node.js 22 or newer
 - npm
 - Git
 

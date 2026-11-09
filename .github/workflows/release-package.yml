@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - "v1.8.0"
+      - "v*"
 
 jobs:
   package:
@@ -12,12 +12,24 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
+
+      - name: Check Tag Matches Version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $version = node -p "require('./package.json').version"
+          if ($env:TAG_NAME -ne "v$version") {
+            Write-Error "Tag $env:TAG_NAME does not match package.json version v$version."
+            exit 1
+          }
 
       - name: Install Dependencies
         run: npm ci
@@ -45,7 +57,7 @@ jobs:
         run: Compress-Archive -Path dist/package/* -DestinationPath "dist/better-crafting-${{ github.ref_name }}.zip"
 
       - name: Upload Runtime Package Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: better-crafting-${{ github.ref_name }}
           path: dist/better-crafting-${{ github.ref_name }}.zip
