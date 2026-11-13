@@ -1,6 +1,7 @@
 import Component from "@wayward/game/ui/component/Component";
 import { ItemType } from "@wayward/game/game/item/IItem";
 import type Item from "@wayward/game/game/item/Item";
+import type BetterCraftingDialogShell from "./dialog/BetterCraftingDialogShell";
 import type { IBulkCraftRequest, ICraftSelectionRequest, IDismantleRequest } from "./multiplayer/BetterCraftingProtocol";
 type CraftCallback = (itemType: ItemType, required: Item[] | undefined, consumed: Item[] | undefined, base: Item | undefined) => Promise<void>;
 type BulkCraftCallback = (itemType: ItemType, quantity: number, excludedIds: Set<number>) => Promise<void>;
@@ -35,9 +36,6 @@ export default class BetterCraftingPanel extends Component {
     private readonly selectionSession;
     private selectionSnapshot;
     private selectionController;
-    private tabBar;
-    private closeBtn;
-    private craftFrame;
     private scrollContent;
     private normalScrollInner;
     private bulkScrollInner;
@@ -52,7 +50,6 @@ export default class BetterCraftingPanel extends Component {
     private craftBtn;
     private statusRegion;
     private readonly validationMessageTimers;
-    private activeDocumentDragCleanup?;
     private get selectedItems();
     private get splitSelectedItems();
     private get normalRenderReservations();
@@ -70,8 +67,9 @@ export default class BetterCraftingPanel extends Component {
     private _inventoryWatchPlayer;
     private get activeTab();
     private set activeTab(value);
-    private normalTabBtn;
-    private bulkTabBtn;
+    private mountedDialog?;
+    private sessionOpen;
+    private highlightHost?;
     private normalBody;
     private normalStaticContent;
     private normalFooter;
@@ -133,10 +131,6 @@ export default class BetterCraftingPanel extends Component {
     consumeLastBulkResolutionMessage(): string | undefined;
     private setSafeCraftingEnabled;
     private resetSafeCraftingEnabled;
-    private getPanelScale;
-    private anchorPanelToViewport;
-    private getMinDimensionPx;
-    private beginResize;
     private isConfiguredHotkey;
     private isConfiguredCloseHotkey;
     private isTypingInEditableControl;
@@ -183,9 +177,15 @@ export default class BetterCraftingPanel extends Component {
     serializeDismantleRequest(requestId: number, quantity: number): IDismantleRequest | undefined;
     openDismantle(item: Item): void;
     private applyPanelModeLayout;
+    private getDialogTitle;
     private switchTab;
+    attachDialog(dialog: BetterCraftingDialogShell): void;
+    private detachDialog;
+    private readonly onDialogClose;
+    private readonly onDialogLoad;
     showPanel(): void;
     hidePanel(): void;
+    endSession(): void;
     get panelVisible(): boolean;
     setBulkAbortCallback(cb: (() => void) | null): void;
     setPanelHideCallback(cb: (() => void) | null): void;

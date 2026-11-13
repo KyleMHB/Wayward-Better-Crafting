@@ -1,5 +1,8 @@
 import Mod from '@wayward/game/mod/Mod';
 import BetterCraftingPanel from './src/BetterCraftingDialog';
+import BetterCraftingDialogShell, { BETTER_CRAFTING_DIALOG_DESCRIPTION } from "./src/dialog/BetterCraftingDialogShell";
+import Register from "@wayward/game/mod/ModRegistry";
+import type { DialogId } from "@wayward/game/ui/screen/screens/game/Dialogs";
 import { EventHandler } from "@wayward/game/event/EventManager";
 import { EventBus } from "@wayward/game/event/EventBuses";
 import { ActionType } from "@wayward/game/game/entity/action/IAction";
@@ -373,6 +376,9 @@ export default class BetterCrafting extends Mod {
     @Mod.globalData<BetterCrafting>()
     public globalData!: IBetterCraftingGlobalData;
 
+    @Register.dialog("BetterCrafting", BETTER_CRAFTING_DIALOG_DESCRIPTION, BetterCraftingDialogShell)
+    public readonly dialogId!: DialogId;
+
     public panel?: BetterCraftingPanel;
 
     public bypassIntercept = false;
@@ -588,10 +594,7 @@ export default class BetterCrafting extends Mod {
         this.clearPendingApprovals();
         this.clearSettingsOptionSubscriptions();
         this.composition.unload();
-        this.panel?.hidePanel();
-        this.panel?.destroyListeners();
-        this.panel?.remove();
-        this.panel = undefined;
+        this.disposePanel();
     }
 
     @EventHandler(EventBus.PlayerManager, "preRemove")
@@ -603,10 +606,7 @@ export default class BetterCrafting extends Mod {
         if (player === localPlayer) {
             this.abortBulkCraft("player_replacement");
             this.clearPendingApprovals();
-            this.panel?.hidePanel();
-            this.panel?.destroyListeners();
-            this.panel?.remove();
-            this.panel = undefined;
+            this.disposePanel();
         }
     }
 
@@ -1084,10 +1084,41 @@ export default class BetterCrafting extends Mod {
                 this.panel.setPanelHideCallback(() => {
                     this.clearPendingApprovals();
                 });
-                gameScreen.append(this.panel);
             }
         }
         return this.panel;
+    }
+
+    /**
+     * Opens the dialog, or refocuses it if already open, and loads content into the persistent panel.
+     * The game builds a new dialog instance per open, so the initializer mounts the panel every time.
+     */
+    private openDialog(load: (panel: BetterCraftingPanel) => void): void {
+        const dialogs = this.getDialogManager();
+        const panel = this.ensurePanel();
+        if (!dialogs || !panel) return;
+
+        dialogs.open<BetterCraftingDialogShell>(this.dialogId, dialog => {
+            panel.attachDialog(dialog);
+            load(panel);
+            panel.showPanel();
+        });
+    }
+
+    /** Closing through the DialogManager fires the dialog close event, which runs the panel cleanup. */
+    private closeDialog(): void {
+        this.getDialogManager()?.close(this.dialogId);
+    }
+
+    private getDialogManager() {
+        return ui?.screens?.get(ScreenId.Game)?.dialogs;
+    }
+
+    private disposePanel(): void {
+        this.closeDialog();
+        this.panel?.destroyListeners();
+        this.panel?.remove();
+        this.panel = undefined;
     }
 
     private findMatchingItems(player: Player, type: ItemType | ItemTypeGroup, cache?: MatchingItemCache): Item[] {
@@ -1746,14 +1777,13 @@ export default class BetterCrafting extends Mod {
             const itemType = args[0] as number;
             if (!itemDescriptions[itemType]?.recipe) return;
 
-            const panel = this.ensurePanel();
-            if (panel) {
+            this.openDialog(panel => {
+                // A recipe click replaces an open dismantle session in place, as hiding and reshowing did.
                 if (panel.isDismantleMode()) {
-                    panel.hidePanel();
+                    panel.endSession();
                 }
                 panel.updateRecipe(itemType);
-                panel.showPanel();
-            }
+            });
             return false;
         }
 
@@ -1762,13 +1792,11 @@ export default class BetterCrafting extends Mod {
             if (!item) return;
             if (!itemDescriptions[item.type]?.dismantle) return;
 
-            const panel = this.ensurePanel();
-            if (panel) {
+            this.openDialog(panel => {
                 if (!panel.isSameDismantleType(item.type)) {
                     panel.openDismantle(item);
                 }
-                panel.showPanel();
-            }
+            });
             return false;
         }
     }

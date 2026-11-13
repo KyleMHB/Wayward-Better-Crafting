@@ -8,29 +8,20 @@ const presentation = loadTypeScriptModule(
     { "../itemState": itemState },
 );
 
-test("panel presentation keeps distinct tab identities and mode frame classes", () => {
+test("panel presentation keeps distinct mode classes and safe-toggle placement", () => {
     assert.deepEqual(presentation.getPanelChrome("craft", "normal"), {
         panelClasses: ["bc-panel-craft", "bc-panel-normal"],
-        frameClasses: ["bc-craft-frame"],
         footerClasses: ["bc-normal-footer"],
-        normalTabClasses: ["bc-tab-btn", "bc-tab-normal", "bc-tab-active"],
-        bulkTabClasses: ["bc-tab-btn", "bc-tab-bulk"],
         safeTogglePlacement: undefined,
     });
     assert.deepEqual(presentation.getPanelChrome("craft", "bulk"), {
         panelClasses: ["bc-panel-craft", "bc-panel-bulk"],
-        frameClasses: ["bc-craft-frame"],
         footerClasses: ["bc-bulk-footer"],
-        normalTabClasses: ["bc-tab-btn", "bc-tab-normal"],
-        bulkTabClasses: ["bc-tab-btn", "bc-tab-bulk", "bc-tab-active"],
         safeTogglePlacement: "bulk-footer",
     });
     assert.deepEqual(presentation.getPanelChrome("dismantle", "normal"), {
         panelClasses: ["bc-panel-dismantle"],
-        frameClasses: ["bc-craft-frame", "bc-craft-frame-neutral"],
         footerClasses: ["bc-dismantle-footer"],
-        normalTabClasses: ["bc-tab-btn", "bc-tab-normal"],
-        bulkTabClasses: ["bc-tab-btn", "bc-tab-bulk"],
         safeTogglePlacement: undefined,
     });
 });

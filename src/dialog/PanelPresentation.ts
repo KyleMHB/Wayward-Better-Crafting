@@ -5,10 +5,7 @@ export type CraftTab = "normal" | "bulk";
 
 export interface IPanelChrome {
     panelClasses: string[];
-    frameClasses: string[];
     footerClasses: string[];
-    normalTabClasses: string[];
-    bulkTabClasses: string[];
     safeTogglePlacement: "bulk-footer" | undefined;
 }
 
@@ -19,12 +16,7 @@ export function getPanelChrome(mode: PanelMode, activeTab: CraftTab): IPanelChro
         panelClasses: dismantle
             ? ["bc-panel-dismantle"]
             : ["bc-panel-craft", bulk ? "bc-panel-bulk" : "bc-panel-normal"],
-        frameClasses: dismantle
-            ? ["bc-craft-frame", "bc-craft-frame-neutral"]
-            : ["bc-craft-frame"],
         footerClasses: [dismantle ? "bc-dismantle-footer" : bulk ? "bc-bulk-footer" : "bc-normal-footer"],
-        normalTabClasses: ["bc-tab-btn", "bc-tab-normal", ...(!dismantle && !bulk ? ["bc-tab-active"] : [])],
-        bulkTabClasses: ["bc-tab-btn", "bc-tab-bulk", ...(!dismantle && bulk ? ["bc-tab-active"] : [])],
         safeTogglePlacement: bulk ? "bulk-footer" : undefined,
     };
 }

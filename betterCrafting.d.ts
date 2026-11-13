@@ -1,5 +1,6 @@
 import Mod from '@wayward/game/mod/Mod';
 import BetterCraftingPanel from './src/BetterCraftingDialog';
+import type { DialogId } from "@wayward/game/ui/screen/screens/game/Dialogs";
 import { ActionType } from "@wayward/game/game/entity/action/IAction";
 import type { IActionHandlerApi } from "@wayward/game/game/entity/action/IAction";
 import type Entity from "@wayward/game/game/entity/Entity";
@@ -27,6 +28,7 @@ interface IVanillaCraftBypassPermitRequest {
 export default class BetterCrafting extends Mod {
     static readonly INSTANCE: BetterCrafting;
     globalData: IBetterCraftingGlobalData;
+    readonly dialogId: DialogId;
     panel?: BetterCraftingPanel;
     bypassIntercept: boolean;
     private shiftHeld;
@@ -80,6 +82,10 @@ export default class BetterCrafting extends Mod {
     private trySendVanillaBypassPermit;
     private consumeServerOperation;
     private ensurePanel;
+    private openDialog;
+    private closeDialog;
+    private getDialogManager;
+    private disposePanel;
     private findMatchingItems;
     private buildRecipeInventorySnapshot;
     private executeCraft;

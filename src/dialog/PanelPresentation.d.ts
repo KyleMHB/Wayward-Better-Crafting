@@ -2,10 +2,7 @@ export type PanelMode = "craft" | "dismantle";
 export type CraftTab = "normal" | "bulk";
 export interface IPanelChrome {
     panelClasses: string[];
-    frameClasses: string[];
     footerClasses: string[];
-    normalTabClasses: string[];
-    bulkTabClasses: string[];
     safeTogglePlacement: "bulk-footer" | undefined;
 }
 export declare function getPanelChrome(mode: PanelMode, activeTab: CraftTab): IPanelChrome;

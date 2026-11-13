@@ -48,8 +48,9 @@ import {
     SECTION_SORTS,
 } from "./dialog/theme";
 import { bindTextInputIsolation } from "./dialog/inputIsolation";
-import { SelectionSession, type ISelectionInventory, type ISelectionSessionSnapshot } from "./dialog/SelectionSession";
+import { SelectionSession, type ISelectionInventory, type ISelectionSessionSnapshot, type SelectionView } from "./dialog/SelectionSession";
 import { PanelSelectionController } from "./dialog/PanelSelectionController";
+import type BetterCraftingDialogShell from "./dialog/BetterCraftingDialogShell";
 import {
     canToggleRowSelection,
     getDismantleQuantityMax,
@@ -158,6 +159,7 @@ type HelpBoxId = "normal" | "bulk" | "dismantle";
 
 const craftDebugLog = Log.warn("Better Crafting", "CraftDebug");
 const MAX_BULK_CRAFT_QUANTITY = 256;
+const STYLE_ID = "better-crafting-styles";
 
 function getItemId(item: Item | undefined): number | undefined {
     return getItemIdSafe(item);
@@ -206,9 +208,6 @@ export default class BetterCraftingPanel extends Component {
     private readonly selectionSession = new SelectionSession();
     private selectionSnapshot: ISelectionSessionSnapshot = SelectionSession.emptySnapshot();
     private selectionController!: PanelSelectionController;
-    private tabBar!: HTMLDivElement;
-    private closeBtn!: HTMLButtonElement;
-    private craftFrame!: Component;
     private scrollContent: Component;
     private normalScrollInner!: Component;
     private bulkScrollInner!: Component;
@@ -223,7 +222,6 @@ export default class BetterCraftingPanel extends Component {
     private craftBtn!: Button;
     private statusRegion!: Component;
     private readonly validationMessageTimers = new Map<Text, ReturnType<typeof setTimeout>>();
-    private activeDocumentDragCleanup?: () => void;
 
     private get selectedItems(): Map<number, Item[]> { return this.createNormalSelectionMap(); }
     private get splitSelectedItems(): Map<number, INormalSplitSelection> { return this.createSplitSelectionMap(); }
@@ -265,8 +263,11 @@ export default class BetterCraftingPanel extends Component {
     // ── Tab state ─────────────────────────────────────────────────────────────
     private get activeTab(): "normal" | "bulk" { return this.selectionSnapshot.activeTab; }
     private set activeTab(tab: "normal" | "bulk") { this.selectionController.setActiveTab(tab); }
-    private normalTabBtn!: HTMLButtonElement;
-    private bulkTabBtn!: HTMLButtonElement;
+    /** The vanilla dialog currently showing this panel; undefined while the window is closed. */
+    private mountedDialog?: BetterCraftingDialogShell;
+    /** True from showPanel() until the session is ended by a close or a craft/dismantle switch. */
+    private sessionOpen = false;
+    private highlightHost?: BetterCraftingDialogShell;
     private normalBody!: Component;
     private normalStaticContent!: Component;
     private normalFooter!: Component;
@@ -409,74 +410,6 @@ export default class BetterCraftingPanel extends Component {
         this.setSafeCraftingEnabled(true);
     }
 
-    private getPanelScale(panelRect = this.element.getBoundingClientRect()): number {
-        return this.element.offsetWidth > 0
-            ? panelRect.width / this.element.offsetWidth
-            : 1;
-    }
-
-    private anchorPanelToViewport(): { panelRect: DOMRect; scale: number; cssLeft: number; cssTop: number } {
-        const panelRect = this.element.getBoundingClientRect();
-        const scale = this.getPanelScale(panelRect);
-        const cssLeft = panelRect.left / scale;
-        const cssTop = panelRect.top / scale;
-
-        this.style.set("transform", "none");
-        this.element.style.left = `${cssLeft}px`;
-        this.element.style.top = `${cssTop}px`;
-
-        return { panelRect, scale, cssLeft, cssTop };
-    }
-
-    private getMinDimensionPx(property: "minWidth" | "minHeight", fallback: number): number {
-        const computedValue = window.getComputedStyle(this.element)[property];
-        const parsed = Number.parseFloat(computedValue);
-        return Number.isFinite(parsed) ? parsed : fallback;
-    }
-
-    private beginResize(direction: "right" | "bottom" | "corner", event: MouseEvent): void {
-        if (event.button !== 0) return;
-
-        event.preventDefault();
-        event.stopPropagation();
-
-        const { panelRect, scale } = this.anchorPanelToViewport();
-        const startX = event.clientX;
-        const startY = event.clientY;
-        const startWidth = panelRect.width / scale;
-        const startHeight = panelRect.height / scale;
-        const minWidth = this.getMinDimensionPx("minWidth", 280);
-        const minHeight = this.getMinDimensionPx("minHeight", 200);
-
-        this.element.style.width = `${startWidth}px`;
-        this.element.style.height = `${startHeight}px`;
-
-        const onMouseMove = (moveEvent: MouseEvent) => {
-            const deltaX = (moveEvent.clientX - startX) / scale;
-            const deltaY = (moveEvent.clientY - startY) / scale;
-
-            if (direction === "right" || direction === "corner") {
-                this.element.style.width = `${Math.max(minWidth, startWidth + deltaX)}px`;
-            }
-
-            if (direction === "bottom" || direction === "corner") {
-                this.element.style.height = `${Math.max(minHeight, startHeight + deltaY)}px`;
-            }
-        };
-
-        this.activeDocumentDragCleanup?.();
-        const cleanup = () => {
-            document.removeEventListener("mousemove", onMouseMove);
-            document.removeEventListener("mouseup", onMouseUp);
-            if (this.activeDocumentDragCleanup === cleanup) this.activeDocumentDragCleanup = undefined;
-        };
-        const onMouseUp = () => cleanup();
-
-        document.addEventListener("mousemove", onMouseMove);
-        document.addEventListener("mouseup", onMouseUp);
-        this.activeDocumentDragCleanup = cleanup;
-    }
-
     private isConfiguredHotkey(key: string): boolean {
         return key === this.activationHotkey;
     }
@@ -602,23 +535,10 @@ export default class BetterCraftingPanel extends Component {
         } as const;
 
         // ── Global styles (injected once) ────────────────────────────────────
-        const STYLE_ID = "better-crafting-styles";
         if (!document.getElementById(STYLE_ID)) {
             const styleEl = document.createElement("style");
             styleEl.id = STYLE_ID;
             styleEl.textContent = `
-                /* ── Panel: never fade regardless of Wayward focus state ────── */
-                .better-crafting-panel {
-                    --bc-panel-accent: #8c7b44;
-                    --bc-panel-accent-soft: rgba(140, 123, 68, 0.45);
-                    opacity: 1 !important;
-                    position: relative;
-                    box-sizing: border-box;
-                    border-style: solid !important;
-                    border-width: 1px !important;
-                    border-color: var(--bc-panel-accent) !important;
-                }
-
                 /* ── Title / headings: hardcoded warm-cream, won't dim ───────── */
                 .better-crafting-title {
                     color: #d4c89a !important;
@@ -634,7 +554,6 @@ export default class BetterCraftingPanel extends Component {
                     font-weight: bold !important;
                     border: 1px solid ${buttonTheme.craftBorder} !important;
                     transition: background 0.2s;
-                    opacity: 1 !important;
                 }
                 .better-crafting-craft-btn,
                 .better-crafting-craft-btn * {
@@ -722,126 +641,11 @@ export default class BetterCraftingPanel extends Component {
                     max-height: var(--bc-section-height, 300px);
                 }
 
-                /* ── Tab bar ─────────────────────────────────────────────────── */
-                .bc-tab-bar {
+                /* ── Dialog panels: each body owns its scroll port, so the vanilla panel must not scroll ── */
+                .better-crafting-dialog .game-dialog-panel {
                     display: flex;
-                    flex-shrink: 0;
-                    width: 100%;
-                    border-bottom: 1px solid var(--color-border, #554433);
-                }
-                .bc-header-bar {
-                    display: flex;
-                    align-items: flex-start;
-                    gap: 10px;
-                    flex-shrink: 0;
-                    padding: 8px 14px 0;
-                }
-                .bc-tab-btn {
-                    flex: 1;
-                    padding: 7px 12px;
-                    border: none;
-                    cursor: pointer;
-                    font-size: 0.92em;
-                    font-family: inherit;
-                    transition: color 0.15s, border-color 0.15s, background 0.15s;
-                }
-                .bc-tab-normal {
-                    background: rgba(40, 30, 16, 0.45);
-                    color: #aa9766;
-                    border-bottom: 2px solid rgba(176, 156, 90, 0.35);
-                }
-                .bc-tab-normal:hover {
-                    color: #d4c89a;
-                    background: rgba(52, 39, 22, 0.58);
-                    border-bottom-color: rgba(196, 174, 106, 0.55);
-                }
-                .bc-tab-normal.bc-tab-active {
-                    color: #e4d8a9;
-                    border-bottom: 2px solid #c4ae6a;
-                    background: rgba(64, 48, 26, 0.82);
-                }
-                .bc-tab-bulk {
-                    background: rgba(16, 32, 48, 0.45);
-                    color: #6f9fbe;
-                    border: none;
-                    border-bottom: 2px solid rgba(58, 130, 184, 0.35);
-                }
-                .bc-tab-bulk:hover {
-                    color: #a8d0ef;
-                    background: rgba(22, 43, 67, 0.58);
-                    border-bottom-color: rgba(90, 158, 210, 0.55);
-                }
-                .bc-tab-bulk.bc-tab-active {
-                    color: #c3def3;
-                    border-bottom: 2px solid #5a9ed2;
-                    background: rgba(24, 54, 90, 0.82);
-                }
-                .bc-panel-close {
-                    position: absolute;
-                    top: 0;
-                    right: 5px;
-                    z-index: 4;
-                    width: 26px;
-                    height: 26px;
-                    padding: 0 2px;
-                    border: 0;
-                    background: transparent;
-                    color: #ffffff;
-                    font: inherit;
-                    font-size: 1.7em;
-                    font-weight: 400;
-                    line-height: 1;
-                    cursor: pointer;
-                    transition: color 0.12s ease, opacity 0.12s ease;
-                }
-                .bc-panel-close:hover {
-                    color: #ffffff;
-                    opacity: 0.8;
-                }
-                .bc-craft-frame {
-                    display: flex;
-                    flex: 1 1 0;
                     flex-direction: column;
-                    min-height: 0;
-                    margin: 0 14px;
-                    border: 1px solid var(--bc-panel-accent);
-                    border-radius: 3px;
-                    box-sizing: border-box;
                     overflow: hidden;
-                }
-                .bc-panel-bulk .bc-craft-frame {
-                    border-color: var(--bc-panel-accent) !important;
-                }
-                .bc-resize-handle {
-                    position: absolute;
-                    z-index: 2;
-                    background: transparent;
-                }
-                .bc-resize-handle-right {
-                    top: 0;
-                    right: 0;
-                    width: 10px;
-                    height: calc(100% - 12px);
-                    cursor: ew-resize;
-                }
-                .bc-resize-handle-bottom {
-                    left: 0;
-                    right: 12px;
-                    bottom: 0;
-                    height: 10px;
-                    cursor: ns-resize;
-                }
-                .bc-resize-handle-corner {
-                    right: 0;
-                    bottom: 0;
-                    width: 14px;
-                    height: 14px;
-                    cursor: nwse-resize;
-                    background-image:
-                        linear-gradient(135deg, transparent 0 50%, var(--bc-panel-accent-soft) 50% 56%, transparent 56% 100%),
-                        linear-gradient(135deg, transparent 0 68%, var(--bc-panel-accent-soft) 68% 74%, transparent 74% 100%),
-                        linear-gradient(135deg, transparent 0 86%, var(--bc-panel-accent) 86% 92%, transparent 92% 100%);
-                    background-repeat: no-repeat;
                 }
 
                 /* ── Bulk item row: excluded state ────────────────────────────── */
@@ -1002,11 +806,6 @@ export default class BetterCraftingPanel extends Component {
                 .bc-panel-bulk .bc-safe-toggle-checkbox {
                     color: #8ab8d8 !important;
                 }
-                .bc-panel-bulk {
-                    --bc-panel-accent: #3a82b8;
-                    --bc-panel-accent-soft: rgba(58, 130, 184, 0.45);
-                    border-color: var(--bc-panel-accent) !important;
-                }
                 /* Footer border */
                 .bc-panel-bulk .dialog-footer {
                     border-top-color: #1e3a58 !important;
@@ -1100,29 +899,11 @@ export default class BetterCraftingPanel extends Component {
                     color: ${buttonTheme.text} !important;
                 }
 
-                .bc-panel-dismantle {
-                    --bc-panel-accent: #6a3428;
-                    --bc-panel-accent-soft: rgba(106, 52, 40, 0.45);
-                    border-color: var(--bc-panel-accent) !important;
-                }
-                .bc-panel-dismantle .bc-header-bar {
-                    min-height: 22px;
-                    padding: 0 !important;
-                }
-                .bc-panel-dismantle .bc-craft-frame {
-                    margin: 0 !important;
-                    border: 0 !important;
-                    border-radius: 0 !important;
-                }
                 .bc-panel-dismantle .dialog-footer {
                     border-top-color: #5c2f24 !important;
                 }
                 .bc-panel-dismantle .better-crafting-body {
                     padding-top: 0 !important;
-                }
-                .bc-panel-dismantle .bc-panel-close {
-                    top: 5px;
-                    right: 6px;
                 }
                 .bc-panel-dismantle .better-crafting-heading,
                 .bc-panel-dismantle .better-crafting-title,
@@ -1224,91 +1005,15 @@ export default class BetterCraftingPanel extends Component {
             document.head.appendChild(styleEl);
         }
 
-        // ── Panel shell ──────────────────────────────────────────────────────
-        this.classes.add("dialog", "game-dialog-panel", "better-crafting-panel");
-        this.style.set("position", "fixed");
-        this.style.set("top", "12%");
-        this.style.set("left", "50%");
-        this.style.set("transform", "translateX(-50%)");
-
-        this.style.set("width", "40vw");
-        this.style.set("min-width", "280px");
-        this.style.set("height", "60vh");
-        this.style.set("min-height", "200px");
-
-        this.style.set("overflow", "hidden");
-        this.style.set("z-index", "1000");
-        this.style.set("display", "none");
-        this.style.set("flex-direction", "column");
+        // ── Content root ─────────────────────────────────────────────────────
+        // This component is never shown itself. It owns the bodies, footers and status region while no
+        // dialog is open; attachDialog() moves them into the vanilla dialog's panels and footer.
+        this.classes.add("better-crafting-panel");
 
         // ── Keyboard listeners ────────────────────────────────────────────────
         document.addEventListener("keydown", this._onShiftDown);
         document.addEventListener("keyup", this._onShiftUp);
         window.addEventListener("blur", this._onBlur);
-
-        // ── Drag on entire panel background ──────────────────────────────────
-        this.element.addEventListener("mousedown", (e: MouseEvent) => {
-            if (e.button !== 0) return;
-            const t = e.target as HTMLElement;
-            if (t.closest("button, .better-crafting-item-list, input, select, .bc-resize-handle")) return;
-
-            const { scale, cssLeft, cssTop } = this.anchorPanelToViewport();
-            const startX   = e.clientX;
-            const startY   = e.clientY;
-
-            const onMouseMove = (ev: MouseEvent) => {
-                this.element.style.left = `${cssLeft + (ev.clientX - startX) / scale}px`;
-                this.element.style.top  = `${cssTop  + (ev.clientY - startY) / scale}px`;
-            };
-            this.activeDocumentDragCleanup?.();
-            const cleanup = () => {
-                document.removeEventListener("mousemove", onMouseMove);
-                document.removeEventListener("mouseup",  onMouseUp);
-                if (this.activeDocumentDragCleanup === cleanup) this.activeDocumentDragCleanup = undefined;
-            };
-            const onMouseUp = () => cleanup();
-            document.addEventListener("mousemove", onMouseMove);
-            document.addEventListener("mouseup",   onMouseUp);
-            this.activeDocumentDragCleanup = cleanup;
-        });
-
-        // ── Tab bar ───────────────────────────────────────────────────────────
-        const headerBar = document.createElement("div");
-        headerBar.className = "bc-header-bar";
-
-        const tabBar = document.createElement("div");
-        tabBar.className = "bc-tab-bar";
-        this.tabBar = tabBar;
-        tabBar.style.flex = "1 1 auto";
-
-        this.normalTabBtn = document.createElement("button");
-        const initialChrome = getPanelChrome("craft", "normal");
-        this.normalTabBtn.className = initialChrome.normalTabClasses.join(" ");
-        this.normalTabBtn.textContent = "Normal Crafting";
-        this.normalTabBtn.addEventListener("click", () => this.switchTab("normal"));
-
-        this.bulkTabBtn = document.createElement("button");
-        this.bulkTabBtn.className = initialChrome.bulkTabClasses.join(" ");
-        this.bulkTabBtn.textContent = "Bulk Crafting";
-        this.bulkTabBtn.addEventListener("click", () => this.switchTab("bulk"));
-
-        tabBar.appendChild(this.normalTabBtn);
-        tabBar.appendChild(this.bulkTabBtn);
-        headerBar.appendChild(tabBar);
-        const closeBtn = document.createElement("button");
-        closeBtn.className = "bc-panel-close";
-        closeBtn.type = "button";
-        closeBtn.innerHTML = "&times;";
-        closeBtn.setAttribute("aria-label", "Close");
-        closeBtn.title = "Close";
-        closeBtn.addEventListener("click", () => this.hidePanel());
-        this.closeBtn = closeBtn;
-        headerBar.appendChild(closeBtn);
-        this.element.appendChild(headerBar);
-
-        this.craftFrame = new Component();
-        this.craftFrame.classes.add(...initialChrome.frameClasses);
-        this.append(this.craftFrame);
 
         this.statusRegion = new Component();
         this.statusRegion.classes.add("bc-status-region");
@@ -1317,21 +1022,6 @@ export default class BetterCraftingPanel extends Component {
         this.statusRegion.style.set("flex-shrink", "0");
         this.statusRegion.style.set("padding", "0 10px");
         this.append(this.statusRegion);
-
-        const rightResizeHandle = document.createElement("div");
-        rightResizeHandle.className = "bc-resize-handle bc-resize-handle-right";
-        rightResizeHandle.addEventListener("mousedown", (e: MouseEvent) => this.beginResize("right", e));
-        this.element.appendChild(rightResizeHandle);
-
-        const bottomResizeHandle = document.createElement("div");
-        bottomResizeHandle.className = "bc-resize-handle bc-resize-handle-bottom";
-        bottomResizeHandle.addEventListener("mousedown", (e: MouseEvent) => this.beginResize("bottom", e));
-        this.element.appendChild(bottomResizeHandle);
-
-        const cornerResizeHandle = document.createElement("div");
-        cornerResizeHandle.className = "bc-resize-handle bc-resize-handle-corner";
-        cornerResizeHandle.addEventListener("mousedown", (e: MouseEvent) => this.beginResize("corner", e));
-        this.element.appendChild(cornerResizeHandle);
 
         // ── Normal: Scrollable body ───────────────────────────────────────────
         this.normalBody = new Component();
@@ -1343,7 +1033,7 @@ export default class BetterCraftingPanel extends Component {
         this.normalBody.style.set("overflow", "hidden");
         this.normalBody.style.set("padding", "8px 10px");
         this.normalBody.style.set("gap", "8px");
-        this.craftFrame.append(this.normalBody);
+        this.append(this.normalBody);
 
         this.normalStaticContent = this.createStaticContentContainer();
         this.normalBody.append(this.normalStaticContent);
@@ -1353,7 +1043,7 @@ export default class BetterCraftingPanel extends Component {
 
         // ── Normal: Footer ────────────────────────────────────────────────────
         this.normalFooter = new Component();
-        this.normalFooter.classes.add("dialog-footer", "bc-normal-footer");
+        this.normalFooter.classes.add("bc-normal-footer");
         this.normalFooter.style.set("padding", "8px 10px");
         this.normalFooter.style.set("display", "flex");
         this.normalFooter.style.set("gap", "6px");
@@ -1378,8 +1068,8 @@ export default class BetterCraftingPanel extends Component {
         this.bulkBody.style.set("overflow", "hidden");
         this.bulkBody.style.set("padding", "8px 10px");
         this.bulkBody.style.set("gap", "8px");
-        this.bulkBody.style.set("display", "none");
-        this.craftFrame.append(this.bulkBody);
+        this.bulkBody.style.set("display", "flex");
+        this.append(this.bulkBody);
 
         this.bulkStaticContent = this.createStaticContentContainer();
         this.bulkBody.append(this.bulkStaticContent);
@@ -1389,7 +1079,7 @@ export default class BetterCraftingPanel extends Component {
 
         // ── Bulk: Footer ──────────────────────────────────────────────────────
         this.bulkFooter = new Component();
-        this.bulkFooter.classes.add("dialog-footer", "bc-bulk-footer");
+        this.bulkFooter.classes.add("bc-bulk-footer");
         this.bulkFooter.style.set("padding", "8px 10px");
         this.bulkFooter.style.set("display", "none"); // hidden until tab switch
         this.bulkFooter.style.set("gap", "8px");
@@ -1496,6 +1186,10 @@ export default class BetterCraftingPanel extends Component {
         // ── Section height ResizeObserver ─────────────────────────────────────
         // Keeps --bc-section-height in sync with the visible scroll area so each
         // section box never overflows its fair share of the available height.
+        // Still needed in the vanilla dialog: resizing the window changes the
+        // scroll area, and CSS alone cannot cap a section at the port height.
+        // The variable is set on both bodies because they live in separate
+        // dialog panels and no longer share an ancestor owned by this component.
         // The rAF defer breaks the ResizeObserver loop: updating a CSS variable
         // that changes section max-height can cause scrollContent to resize again
         // in the same layout cycle, which the browser flags as a loop error.
@@ -1509,7 +1203,8 @@ export default class BetterCraftingPanel extends Component {
                            ? this.scrollContent.element.clientHeight
                            : this.bulkScrollContent.element.clientHeight;
                     if (h > 0) {
-                        this.element.style.setProperty('--bc-section-height', `${h}px`);
+                        this.normalBody.element.style.setProperty('--bc-section-height', `${h}px`);
+                        this.bulkBody.element.style.setProperty('--bc-section-height', `${h}px`);
                     }
                 });
             });
@@ -1595,11 +1290,12 @@ export default class BetterCraftingPanel extends Component {
 
     /** Call when the mod unloads to clean up listeners and observers. */
     public destroyListeners(): void {
+        // Normally the dialog has already closed and ended the session; this only drops a stale mount.
+        this.detachDialog();
         this.destroyed = true;
         document.removeEventListener("keydown", this._onShiftDown);
         document.removeEventListener("keyup", this._onShiftUp);
         window.removeEventListener("blur", this._onBlur);
-        this.activeDocumentDragCleanup?.();
         this._unsubscribeInventoryWatch();
         if (this._inventoryRefreshTimer !== null) {
             clearTimeout(this._inventoryRefreshTimer);
@@ -1619,6 +1315,7 @@ export default class BetterCraftingPanel extends Component {
         for (const timeout of this.validationMessageTimers.values()) clearTimeout(timeout);
         this.validationMessageTimers.clear();
         this.resetWindowSessionState();
+        document.getElementById(STYLE_ID)?.remove();
     }
 
     private clearSectionFilterStates(): void {
@@ -1637,7 +1334,7 @@ export default class BetterCraftingPanel extends Component {
     }
 
     private canAccessElements(): boolean {
-        return !this.destroyed && !!this.element?.isConnected;
+        return !this.destroyed && this.mountedDialog !== undefined;
     }
 
     // ── Inventory watching ────────────────────────────────────────────────────
@@ -2022,50 +1719,35 @@ export default class BetterCraftingPanel extends Component {
     }
 
     private applyPanelModeLayout(): void {
-        if (!this.canAccessElements()) return;
+        const dialog = this.mountedDialog;
+        if (!dialog || !this.canAccessElements()) return;
 
         const chrome = getPanelChrome(this.panelMode, this.activeTab);
-        this.element.classList.remove("bc-panel-craft", "bc-panel-normal", "bc-panel-bulk", "bc-panel-dismantle");
-        this.element.classList.add(...chrome.panelClasses);
-        this.normalTabBtn.className = chrome.normalTabClasses.join(" ");
-        this.bulkTabBtn.className = chrome.bulkTabClasses.join(" ");
-        this.craftFrame.classes.remove("bc-craft-frame-neutral");
-        this.craftFrame.classes.add(...chrome.frameClasses);
+        // Mode classes go on the dialog, the nearest ancestor shared by the bodies and the footers.
+        dialog.classes.remove("bc-panel-craft", "bc-panel-normal", "bc-panel-bulk", "bc-panel-dismantle");
+        dialog.classes.add(...chrome.panelClasses);
         this.normalFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
         this.bulkFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
-        const activeFooter = this.panelMode === "craft" && this.activeTab === "normal"
-            ? this.normalFooter
-            : this.bulkFooter;
+        const view: SelectionView = this.panelMode === "dismantle" ? "dismantle" : this.activeTab;
+        const activeFooter = view === "normal" ? this.normalFooter : this.bulkFooter;
         activeFooter.classes.add(...chrome.footerClasses);
         if (this.bulkSafeToggleWrap) {
             this.bulkSafeToggleWrap.style.display = chrome.safeTogglePlacement === "bulk-footer" ? "" : "none";
         }
 
-        if (this.panelMode === "dismantle") {
-            this.tabBar.style.display = "none";
-            this.closeBtn.style.display = "";
-            this.normalBody.style.set("display", "none");
-            this.normalFooter.style.set("display", "none");
-            this.bulkBody.style.set("display", "flex");
-            this.bulkFooter.style.set("display", "flex");
-            this.bulkCraftBtnEl?.setText(TranslationImpl.generator("Dismantle"));
-            return;
-        }
+        // Bulk and Dismantle share one body, so it moves into whichever of the two panels is shown.
+        if (view !== "normal") dialog.getViewPanel(view).append(this.bulkBody);
+        this.normalFooter.style.set("display", view === "normal" ? "flex" : "none");
+        this.bulkFooter.style.set("display", view === "normal" ? "none" : "flex");
+        this.bulkCraftBtnEl?.setText(TranslationImpl.generator(view === "dismantle" ? "Dismantle" : "Bulk Craft"));
+        dialog.showView(view, this.getDialogTitle());
+    }
 
-        this.tabBar.style.display = "";
-        this.closeBtn.style.display = "";
-        this.bulkCraftBtnEl?.setText(TranslationImpl.generator("Bulk Craft"));
-        if (this.activeTab === "bulk") {
-            this.normalBody.style.set("display", "none");
-            this.normalFooter.style.set("display", "none");
-            this.bulkBody.style.set("display", "flex");
-            this.bulkFooter.style.set("display", "flex");
-        } else {
-            this.normalBody.style.set("display", "flex");
-            this.normalFooter.style.set("display", "flex");
-            this.bulkBody.style.set("display", "none");
-            this.bulkFooter.style.set("display", "none");
+    private getDialogTitle(): string {
+        if (this.panelMode === "dismantle" && this.dismantleSelectedItemType !== undefined) {
+            return `Dismantle ${this.getTypeName(this.dismantleSelectedItemType)}`;
         }
+        return "Better Crafting";
     }
 
     // ── Tab switching ─────────────────────────────────────────────────────────
@@ -2076,39 +1758,61 @@ export default class BetterCraftingPanel extends Component {
             return;
         }
         this.activeTab = tab;
-        const chrome = getPanelChrome("craft", tab);
-        this.normalTabBtn.className = chrome.normalTabClasses.join(" ");
-        this.bulkTabBtn.className = chrome.bulkTabClasses.join(" ");
-        this.element.classList.remove("bc-panel-normal", "bc-panel-bulk");
-        this.element.classList.add(...chrome.panelClasses);
-        this.normalFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
-        this.bulkFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
-        const activeFooter = tab === "normal" ? this.normalFooter : this.bulkFooter;
-        activeFooter.classes.add(...chrome.footerClasses);
-        if (this.bulkSafeToggleWrap) {
-            this.bulkSafeToggleWrap.style.display = chrome.safeTogglePlacement === "bulk-footer" ? "" : "none";
-        }
-
-        if (tab === "normal") {
-            this.normalBody.style.set("display", "flex");
-            this.normalFooter.style.set("display", "flex");
-            this.bulkBody.style.set("display", "none");
-            this.bulkFooter.style.set("display", "none");
-        } else {
-            this.normalBody.style.set("display", "none");
-            this.normalFooter.style.set("display", "none");
-            this.bulkBody.style.set("display", "flex");
-            this.bulkFooter.style.set("display", "flex");
-            if (this._bulkContentDirty) {
-                this.buildBulkContent();
-            }
+        this.applyPanelModeLayout();
+        if (tab === "bulk" && this._bulkContentDirty) {
+            this.buildBulkContent();
         }
     }
 
-    public showPanel() {
-        const wasVisible = this.panelVisible;
+    // ── Dialog mounting ───────────────────────────────────────────────────────
 
-        if (!wasVisible) {
+    /**
+     * Mounts the persistent content into the vanilla dialog. Called from the DialogManager.open initializer,
+     * which runs on every open; for a new dialog it runs before the game appends the dialog to the screen.
+     */
+    public attachDialog(dialog: BetterCraftingDialogShell): void {
+        if (this.destroyed || this.mountedDialog === dialog) return;
+
+        this.detachDialog();
+        this.mountedDialog = dialog;
+        dialog.classes.add("better-crafting-panel");
+        dialog.setTabHandler(tab => this.switchTab(tab));
+        dialog.event.subscribe("close", this.onDialogClose);
+        dialog.event.subscribe("load", this.onDialogLoad);
+        dialog.getViewPanel("normal").append(this.normalBody);
+        dialog.getFooterContent().append(this.statusRegion, this.normalFooter, this.bulkFooter);
+        this.applyPanelModeLayout();
+    }
+
+    private detachDialog(): void {
+        const dialog = this.mountedDialog;
+        if (!dialog) return;
+
+        this.mountedDialog = undefined;
+        dialog.event.unsubscribe("close", this.onDialogClose);
+        dialog.event.unsubscribe("load", this.onDialogLoad);
+        dialog.setTabHandler(undefined);
+        // The game removes a closed dialog 100ms after its close event, and removing a component removes
+        // its child components too, so the persistent content has to leave the dialog first.
+        this.append(this.statusRegion, this.normalBody, this.bulkBody, this.normalFooter, this.bulkFooter);
+    }
+
+    private readonly onDialogClose = (dialog: BetterCraftingDialogShell): void => {
+        // Dialog.close() emits "close" every time it is called, and the close button, Escape and the
+        // configured hotkey can all reach it. Only the first close of the mounted dialog ends the session.
+        if (dialog !== this.mountedDialog) return;
+        this.detachDialog();
+        this.endSession();
+    };
+
+    // A new dialog is appended to the screen only after the open initializer ran showPanel(), so the
+    // highlights that showPanel() could not start yet are started once the dialog has loaded.
+    private readonly onDialogLoad = (): void => {
+        if (this.sessionOpen) this.updateHighlights();
+    };
+
+    public showPanel() {
+        if (!this.sessionOpen) {
             this.clearSectionFilterStates();
             if (this.panelMode === "craft") {
                 this.switchTab("normal");
@@ -2116,12 +1820,21 @@ export default class BetterCraftingPanel extends Component {
             this._subscribeInventoryWatch();
         }
 
+        this.sessionOpen = true;
         this.applyPanelModeLayout();
-        this.style.set("display", "flex");
         this.updateHighlights();
     }
 
-    public hidePanel() {
+    /** Closes the window. Cleanup runs from the dialog close event, so every close route shares it. */
+    public hidePanel(): void {
+        void this.mountedDialog?.close();
+    }
+
+    /**
+     * Ends the crafting session: abort, approval cleanup via the hide callback, and session reset. Runs once
+     * per close from the dialog close event, and when a recipe click replaces an open dismantle session.
+     */
+    public endSession(): void {
         closePanelSession({
             abortActive: () => { if (this.bulkCrafting) this.onBulkAbortCallback?.(); },
             notifyHide: () => this.onPanelHideCallback?.(),
@@ -2137,15 +1850,15 @@ export default class BetterCraftingPanel extends Component {
             resetHelp: () => this.resetHelpBoxStates(),
             resetMode: () => { this.panelMode = "craft"; },
         });
+        this.sessionOpen = false;
         this.applyPanelModeLayout();
-        this.style.set("display", "none");
         this._inventoryRefreshQueued = false;
         this.clearHighlights();
         this.bcHideTooltip();
     }
 
     public get panelVisible(): boolean {
-        return this.element?.style.display !== "none";
+        return this.mountedDialog !== undefined;
     }
 
     // ── Bulk craft lifecycle (called by betterCrafting.ts) ────────────────────
@@ -2216,11 +1929,17 @@ export default class BetterCraftingPanel extends Component {
                     : [HighlightType.ItemType, this.recipe.baseComponent]);
             }
         }
-        if (selectors.length > 0) ui?.highlights?.start(this, { selectors } as IHighlight);
+        // The highlight manager ignores hosts that are not in the document, so the open dialog hosts them.
+        const host = this.mountedDialog;
+        if (host && selectors.length > 0) {
+            ui?.highlights?.start(host, { selectors } as IHighlight);
+            this.highlightHost = host;
+        }
     }
 
     private clearHighlights() {
-        ui?.highlights?.end(this);
+        if (this.highlightHost) ui?.highlights?.end(this.highlightHost);
+        this.highlightHost = undefined;
     }
 
     // ── Recipe rendering ──────────────────────────────────────────────────────
@@ -5027,7 +4746,7 @@ export default class BetterCraftingPanel extends Component {
 
     private bcShowTooltip(item: Item, displayName: string, mouseX: number, mouseY: number): void {
         const el = this.bcGetOrCreateTooltip();
-        el.style.fontSize = window.getComputedStyle(this.element).fontSize;
+        el.style.fontSize = window.getComputedStyle(this.mountedDialog?.element ?? this.element).fontSize;
         el.style.borderColor = getQualityColor(item.quality);
         this.bcFillTooltipForItem(el, item.type, displayName, item);
         el.style.display = "block";
@@ -5036,7 +4755,7 @@ export default class BetterCraftingPanel extends Component {
 
     private bcShowTextTooltip(title: string, lines: string[], mouseX: number, mouseY: number): void {
         const el = this.bcGetOrCreateTooltip();
-        el.style.fontSize = window.getComputedStyle(this.element).fontSize;
+        el.style.fontSize = window.getComputedStyle(this.mountedDialog?.element ?? this.element).fontSize;
         el.style.borderColor = "rgba(180,140,60,0.55)";
         this.bcFillTooltipForText(el, title, lines);
         el.style.display = "block";
