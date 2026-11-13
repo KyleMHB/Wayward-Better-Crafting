@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-export function loadTypeScriptModule(url) {
+export function loadTypeScriptModule(url, dependencies = {}) {
     const filename = fileURLToPath(url);
     const source = readFileSync(filename, "utf8");
     const output = ts.transpileModule(source, {
@@ -15,7 +15,8 @@ export function loadTypeScriptModule(url) {
         fileName: filename,
     }).outputText;
     const module = { exports: {} };
-    const require = createRequire(url);
+    const nativeRequire = createRequire(url);
+    const require = specifier => dependencies[specifier] ?? nativeRequire(specifier);
     new Function("exports", "require", "module", "__filename", "__dirname", output)(
         module.exports,
         require,

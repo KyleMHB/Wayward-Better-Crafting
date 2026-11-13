@@ -30,14 +30,13 @@ import {
     isSplitConsumption,
     partitionSelectedItems,
 } from "./craftingSelection";
-import { getCraftStaminaCost } from "./craftStamina";
+import { getCraftStaminaCost, getCraftStaminaValidationMessage } from "./craftStamina";
 import {
     compareQuality,
     getQualityColor,
     getQualityName,
 } from "./dialog/sort";
 import {
-    repairSelectedItemsForRole,
     repairSplitSelection,
     sanitizeSelectedItems,
 } from "./dialog/selection";
@@ -49,7 +48,26 @@ import {
     SECTION_SORTS,
 } from "./dialog/theme";
 import { bindTextInputIsolation } from "./dialog/inputIsolation";
-import { BulkCalculationRecorder } from "./dialog/BulkCalculationMetrics";
+import { SelectionSession, type ISelectionInventory, type ISelectionSessionSnapshot } from "./dialog/SelectionSession";
+import { PanelSelectionController } from "./dialog/PanelSelectionController";
+import {
+    canToggleRowSelection,
+    getDismantleQuantityMax,
+    getDismantleStaminaMax,
+    getPanelChrome,
+    getProgressPresentation,
+    getRemainingUsesText,
+    getSectionCounterText,
+    parseStrictQuantity,
+} from "./dialog/PanelPresentation";
+import {
+    bindPanelRowTooltip,
+    closePanelSession,
+    renderRemainingUsesHint,
+} from "./dialog/PanelRuntimeBindings";
+import { BulkCalculationRecorder } from "./crafting/BulkCalculationMetrics";
+import { BulkSelectionPolicy } from "./crafting/BulkSelectionPolicy";
+import type { IBulkIterationInput } from "./crafting/BulkSelectionPolicy";
 import { getItemIdSafe, getItemIds } from "./itemIdentity";
 import {
     getCraftDurabilityLoss,
@@ -57,13 +75,12 @@ import {
     getRemainingDurabilityUses,
     isItemProtected,
 } from "./itemState";
-import { BETTER_CRAFTING_PROTOCOL_VERSION } from "./multiplayer/BetterCraftingProtocol";
 import type {
     IBulkCraftRequest,
+    IBulkCandidateOrderEntry,
     ICraftSelectionRequest,
     IDismantleRequest,
     ISelectionFailureDetails,
-    ISelectionSlotIds,
 } from "./multiplayer/BetterCraftingProtocol";
 
 type CraftCallback = (itemType: ItemType, required: Item[] | undefined, consumed: Item[] | undefined, base: Item | undefined) => Promise<void>;
@@ -101,12 +118,6 @@ type SectionSemantic = "base" | "consumed" | "used" | "tool";
 type SectionView = "normal" | "bulk" | "dismantle";
 type SelectionReservationRole = "base" | "consumed" | "used" | "tool" | "required" | "target" | "excluded";
 
-interface IExplicitSelection {
-    itemIds: number[];
-    sequence: number;
-    role: SelectionReservationRole;
-}
-
 interface ISectionFilterState {
     filterText: string;
     sort: ContainerSort;
@@ -133,8 +144,6 @@ interface IBulkCraftSelection {
     permanentlyConsumedIds: Set<number>;
     slotSelections: Map<number, Item[]>;
 }
-
-type BulkCandidateCache = Map<string, Item[]>;
 
 interface IResolvedNormalCraftSelection {
     required: Item[];
@@ -169,11 +178,34 @@ function getSectionCounterKey(slotIndex: number, semantic: SectionSemantic = "ba
     return `${slotIndex}:${semantic}`;
 }
 
+class SessionBackedMap<K, V> extends Map<K, V> {
+    private onSet?: (key: K, value: V) => void;
+    private onClear?: () => void;
+
+    public constructor(entries: readonly (readonly [K, V])[], onSet: (key: K, value: V) => void, onClear: () => void) {
+        super(entries);
+        this.onSet = onSet;
+        this.onClear = onClear;
+    }
+
+    public override set(key: K, value: V): this {
+        if (this.onSet) this.onSet(key, value);
+        return super.set(key, value);
+    }
+
+    public override clear(): void {
+        if (this.onClear) this.onClear();
+        super.clear();
+    }
+}
+
 export { DEFAULT_CRAFT_STAMINA_COST, STAMINA_COST_PER_LEVEL } from "./craftStamina";
 
 export default class BetterCraftingPanel extends Component {
     public itemType: number = 0;
-    private panelMode: PanelMode = "craft";
+    private readonly selectionSession = new SelectionSession();
+    private selectionSnapshot: ISelectionSessionSnapshot = SelectionSession.emptySnapshot();
+    private selectionController!: PanelSelectionController;
     private tabBar!: HTMLDivElement;
     private closeBtn!: HTMLButtonElement;
     private craftFrame!: Component;
@@ -193,19 +225,24 @@ export default class BetterCraftingPanel extends Component {
     private readonly validationMessageTimers = new Map<Text, ReturnType<typeof setTimeout>>();
     private activeDocumentDragCleanup?: () => void;
 
-    private selectedItems: Map<number, Item[]> = new Map();
-    private splitSelectedItems: Map<number, INormalSplitSelection> = new Map();
-    private normalRenderReservations: Map<number, SelectionReservationRole> = new Map();
-    private explicitSelections: Map<string, IExplicitSelection> = new Map();
-    private explicitSelectionSequence = 0;
+    private get selectedItems(): Map<number, Item[]> { return this.createNormalSelectionMap(); }
+    private get splitSelectedItems(): Map<number, INormalSplitSelection> { return this.createSplitSelectionMap(); }
+    private get normalRenderReservations(): Map<number, SelectionReservationRole> {
+        const reservations = new Map<number, SelectionReservationRole>();
+        const reserve = (ids: readonly number[], role: SelectionReservationRole) => {
+            for (const id of ids) if (!reservations.has(id)) reservations.set(id, role);
+        };
+        reserve(this.selectionSnapshot.normal.baseIds, "base");
+        for (const slot of this.selectionSnapshot.normal.slots) reserve(slot.usedIds, "used");
+        for (const slot of this.selectionSnapshot.normal.slots) {
+            const component = this.recipe?.components[slot.slotIndex];
+            if ((component?.consumedAmount ?? 0) <= 0) reserve(slot.selectedIds, "tool");
+        }
+        for (const slot of this.selectionSnapshot.normal.slots) reserve(slot.consumedIds, "consumed");
+        return reservations;
+    }
     private sectionCounters: Map<string, Text> = new Map();
-    private sectionFilterStates: Map<string, ISectionFilterState> = new Map();
-    private pendingSectionReselectKeys: Set<string> = new Set();
-    private pendingSortReselectKeys: Set<string> = new Set();
-
-    /** IDs of items selected before last craft. null = first open. */
-    private _pendingSelectionIds: Map<number, number[]> | null = null;
-    private _pendingSplitSelectionIds: Map<number, { consumedIds: number[]; usedIds: number[] }> | null = null;
+    private sectionFilterDebounceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
 
     // ── Tooltip state ─────────────────────────────────────────────────────────
     private bcTooltipEl: HTMLDivElement | null = null;
@@ -226,7 +263,8 @@ export default class BetterCraftingPanel extends Component {
     private _inventoryWatchPlayer: Player | null = null;
 
     // ── Tab state ─────────────────────────────────────────────────────────────
-    private activeTab: "normal" | "bulk" = "normal";
+    private get activeTab(): "normal" | "bulk" { return this.selectionSnapshot.activeTab; }
+    private set activeTab(tab: "normal" | "bulk") { this.selectionController.setActiveTab(tab); }
     private normalTabBtn!: HTMLButtonElement;
     private bulkTabBtn!: HTMLButtonElement;
     private normalBody!: Component;
@@ -237,13 +275,25 @@ export default class BetterCraftingPanel extends Component {
     private bulkFooter!: Component;
     // ── Bulk crafting state ───────────────────────────────────────────────────
     /** Map<slotIndex, Set<itemId>> — excluded item IDs per ingredient slot. */
-    private bulkExcludedIds: Map<number, Set<number>> = new Map();
-    private bulkPreserveDurabilityBySlot: Map<number, boolean> = new Map();
-    private bulkPinnedToolSelections: Map<number, Item[]> = new Map();
-    private bulkPinnedUsedSelections: Map<number, Item[]> = new Map();
-    /** Last itemType for which bulkExcludedIds was built — used to detect recipe changes. */
-    private _lastBulkItemType: number = 0;
-    private bulkQuantity: number = 1;
+    private get bulkExcludedIds(): Map<number, Set<number>> { return this.createBulkExcludedMap(); }
+    private get bulkPreserveDurabilityBySlot(): Map<number, boolean> {
+        return new SessionBackedMap(
+            this.selectionSnapshot.bulk.preserveDurability.map(entry => [entry.slotIndex, entry.preserve] as const),
+            (slotIndex, preserve) => this.selectionController.setBulkPreserveDurability(slotIndex, preserve),
+            () => {
+                for (const entry of this.selectionSnapshot.bulk.preserveDurability) {
+                    this.selectionController.setBulkPreserveDurability(entry.slotIndex, true);
+                }
+            },
+        );
+    }
+    private get bulkPinnedToolSelections(): Map<number, Item[]> { return this.createBulkPinnedMap("tool"); }
+    private get bulkPinnedUsedSelections(): Map<number, Item[]> { return this.createBulkPinnedMap("used"); }
+    private get bulkQuantity(): number { return this.selectionSnapshot.mode === "dismantle" ? this.selectionSnapshot.dismantle.quantity : this.selectionSnapshot.bulk.quantity; }
+    private set bulkQuantity(quantity: number) {
+        if (this.selectionSnapshot.mode === "dismantle") this.selectionController.configureDismantle(this.selectionSnapshot.dismantle.itemType ?? 0, quantity);
+        else this.selectionController.setBulkQuantity(quantity);
+    }
     private bulkQtyInputEl: HTMLInputElement | null = null;
     private bulkMaxLabel: HTMLSpanElement | null = null;
     private bulkCraftBtnEl: Button | null = null;
@@ -251,8 +301,10 @@ export default class BetterCraftingPanel extends Component {
     private bulkSafeToggleWrap: HTMLDivElement | null = null;
     private protectedItemsToggleEl: CheckButton | null = null;
     private protectedItemsWarningEl: HTMLSpanElement | null = null;
-    private allowProtectedBulkItems = false;
-    private allowProtectedDismantleItems = false;
+    private get allowProtectedBulkItems(): boolean { return this.selectionSnapshot.bulk.allowProtectedItems; }
+    private set allowProtectedBulkItems(allow: boolean) { this.selectionController.setAllowProtectedBulkItems(allow); }
+    private get allowProtectedDismantleItems(): boolean { return this.selectionSnapshot.dismantle.allowProtectedItems; }
+    private set allowProtectedDismantleItems(allow: boolean) { this.selectionController.setAllowProtectedDismantleItems(allow); }
     private bulkScrollContent!: Component;
     private _bulkContentDirty = true;
     private bulkStopBtn: Button | null = null;
@@ -261,16 +313,30 @@ export default class BetterCraftingPanel extends Component {
     private onBulkAbortCallback: (() => void) | null = null;
     private onPanelHideCallback: (() => void) | null = null;
     private bulkProgressVerb = "Crafting";
-    private safeCraftingEnabled = true;
-    private lastBulkResolutionMessage?: string;
+    private get safeCraftingEnabled(): boolean { return this.selectionSnapshot.bulk.safeCrafting; }
+    private set safeCraftingEnabled(enabled: boolean) { this.selectionController.setSafeCrafting(enabled); }
+    private get lastBulkResolutionMessage(): string | undefined { return this.selectionSnapshot.bulk.lastFailure; }
+    private set lastBulkResolutionMessage(message: string | undefined) { this.selectionController.setBulkResolutionFailure(message); }
     private activeBulkCalculationRecorder?: BulkCalculationRecorder;
+    private readonly bulkSelectionPolicy = new BulkSelectionPolicy();
     private destroyed = false;
 
-    private dismantleExcludedIds = new Set<number>();
-    private dismantleRequiredSelection?: Item;
-    private dismantleSelectedItemType?: ItemType;
-    private dismantleTargetsManuallyEdited = false;
-    private preserveDismantleRequiredDurability = true;
+    private get dismantleExcludedIds(): Set<number> { return new Set(this.selectionSnapshot.dismantle.excludedIds); }
+    private get dismantleRequiredSelection(): Item | undefined { return this.resolveSessionItem(this.selectionSnapshot.dismantle.requiredItemId); }
+    private set dismantleRequiredSelection(item: Item | undefined) { this.selectionController.setDismantleRequiredSelection(getItemId(item)); }
+    private get dismantleSelectedItemType(): ItemType | undefined { return this.selectionSnapshot.dismantle.itemType as ItemType | undefined; }
+    private set dismantleSelectedItemType(itemType: ItemType | undefined) {
+        if (itemType === undefined) this.selectionController.setMode("craft");
+        else this.selectionController.configureDismantle(itemType, this.selectionSnapshot.dismantle.quantity);
+    }
+    private get dismantleTargetsManuallyEdited(): boolean { return this.selectionSnapshot.dismantle.targetsManuallyEdited; }
+    private set dismantleTargetsManuallyEdited(manuallyEdited: boolean) {
+        this.selectionController.setDismantleTargets(this.selectionSnapshot.dismantle.targetItemIds, manuallyEdited);
+    }
+    private get preserveDismantleRequiredDurability(): boolean { return this.selectionSnapshot.dismantle.preserveRequiredDurability; }
+    private set preserveDismantleRequiredDurability(preserve: boolean) { this.selectionController.setPreserveDismantleRequiredDurability(preserve); }
+    private get panelMode(): PanelMode { return this.selectionSnapshot.mode; }
+    private set panelMode(mode: PanelMode) { this.selectionController.setMode(mode); }
     private helpBoxExpanded: Record<HelpBoxId, boolean> = {
         normal: false,
         bulk: false,
@@ -490,31 +556,19 @@ export default class BetterCraftingPanel extends Component {
             onLeave?: () => void;
         },
     ): void {
-        row.addEventListener("mouseenter", (event: MouseEvent) => {
-            this._hoveredItem = item;
-            this._hoveredDisplayName = displayName;
-            this._hoveredMouseX = event.clientX;
-            this._hoveredMouseY = event.clientY;
-            options?.onEnter?.(event);
-
-            if (this.shiftHeld) {
-                this.bcShowTooltip(item, displayName, event.clientX, event.clientY);
-            }
-        });
-
-        row.addEventListener("mousemove", (event: MouseEvent) => {
-            this._hoveredMouseX = event.clientX;
-            this._hoveredMouseY = event.clientY;
-            if (this.shiftHeld && this.bcTooltipEl && this.bcTooltipEl.style.display !== "none") {
-                this.bcPositionTooltip(event.clientX, event.clientY);
-            }
-        });
-
-        row.addEventListener("mouseleave", () => {
-            this._hoveredItem = null;
-            this.bcHideTooltip();
-            options?.onLeave?.();
-        });
+        bindPanelRowTooltip(row, item, displayName, {
+            isHotkeyHeld: () => this.shiftHeld,
+            setHovered: hovered => {
+                this._hoveredItem = hovered?.item ?? null;
+                this._hoveredDisplayName = hovered?.displayName ?? "";
+                this._hoveredMouseX = hovered?.mouseX ?? 0;
+                this._hoveredMouseY = hovered?.mouseY ?? 0;
+            },
+            show: (hoveredItem, name, mouseX, mouseY) => this.bcShowTooltip(hoveredItem, name, mouseX, mouseY),
+            move: (mouseX, mouseY) => this.bcPositionTooltip(mouseX, mouseY),
+            hide: () => this.bcHideTooltip(),
+            isVisible: () => !!this.bcTooltipEl && this.bcTooltipEl.style.display !== "none",
+        }, options);
     }
 
     public constructor(
@@ -525,6 +579,10 @@ export default class BetterCraftingPanel extends Component {
         initialSafeCrafting = true,
     ) {
         super();
+        this.selectionController = new PanelSelectionController(this.selectionSession, snapshot => {
+            this.selectionSnapshot = snapshot;
+            this.itemType = snapshot.itemType;
+        });
         this.onCraftCallback = onCraft;
         this.onBulkCraftCallback = onBulkCraft;
         this.onDismantleCallback = onDismantle;
@@ -1224,12 +1282,13 @@ export default class BetterCraftingPanel extends Component {
         tabBar.style.flex = "1 1 auto";
 
         this.normalTabBtn = document.createElement("button");
-        this.normalTabBtn.className = "bc-tab-btn bc-tab-normal bc-tab-active";
+        const initialChrome = getPanelChrome("craft", "normal");
+        this.normalTabBtn.className = initialChrome.normalTabClasses.join(" ");
         this.normalTabBtn.textContent = "Normal Crafting";
         this.normalTabBtn.addEventListener("click", () => this.switchTab("normal"));
 
         this.bulkTabBtn = document.createElement("button");
-        this.bulkTabBtn.className = "bc-tab-btn bc-tab-bulk";
+        this.bulkTabBtn.className = initialChrome.bulkTabClasses.join(" ");
         this.bulkTabBtn.textContent = "Bulk Crafting";
         this.bulkTabBtn.addEventListener("click", () => this.switchTab("bulk"));
 
@@ -1248,7 +1307,7 @@ export default class BetterCraftingPanel extends Component {
         this.element.appendChild(headerBar);
 
         this.craftFrame = new Component();
-        this.craftFrame.classes.add("bc-craft-frame");
+        this.craftFrame.classes.add(...initialChrome.frameClasses);
         this.append(this.craftFrame);
 
         this.statusRegion = new Component();
@@ -1294,7 +1353,7 @@ export default class BetterCraftingPanel extends Component {
 
         // ── Normal: Footer ────────────────────────────────────────────────────
         this.normalFooter = new Component();
-        this.normalFooter.classes.add("dialog-footer");
+        this.normalFooter.classes.add("dialog-footer", "bc-normal-footer");
         this.normalFooter.style.set("padding", "8px 10px");
         this.normalFooter.style.set("display", "flex");
         this.normalFooter.style.set("gap", "6px");
@@ -1330,7 +1389,7 @@ export default class BetterCraftingPanel extends Component {
 
         // ── Bulk: Footer ──────────────────────────────────────────────────────
         this.bulkFooter = new Component();
-        this.bulkFooter.classes.add("dialog-footer");
+        this.bulkFooter.classes.add("dialog-footer", "bc-bulk-footer");
         this.bulkFooter.style.set("padding", "8px 10px");
         this.bulkFooter.style.set("display", "none"); // hidden until tab switch
         this.bulkFooter.style.set("gap", "8px");
@@ -1362,8 +1421,7 @@ export default class BetterCraftingPanel extends Component {
         this.bulkQtyInputEl.min = "1";
         this.bulkQtyInputEl.value = String(this.bulkQuantity);
         this.bulkQtyInputEl.addEventListener("change", () => {
-            const raw = this.bulkQtyInputEl!.value.trim();
-            const v = /^\d+$/.test(raw) ? Number(raw) : NaN;
+            const v = parseStrictQuantity(this.bulkQtyInputEl!.value);
             if (Number.isInteger(v) && v >= 1) {
                 const limits = this.computeBulkUiLimits();
                 const max = limits.max;
@@ -1460,6 +1518,81 @@ export default class BetterCraftingPanel extends Component {
         }
     }
 
+    private resolveSessionItem(itemId: number | undefined): Item | undefined {
+        if (itemId === undefined) return undefined;
+        const candidateTypes = new Set<ItemType | ItemTypeGroup>();
+        if (this.recipe?.baseComponent !== undefined) candidateTypes.add(this.recipe.baseComponent);
+        for (const component of this.recipe?.components ?? []) candidateTypes.add(component.type);
+        if (this.dismantleSelectedItemType !== undefined) candidateTypes.add(this.dismantleSelectedItemType);
+        if (this.dismantleDescription?.required !== undefined) candidateTypes.add(this.dismantleDescription.required);
+        for (const type of candidateTypes) {
+            const item = this.findMatchingItems(type).find(candidate => getItemId(candidate) === itemId);
+            if (item) return item;
+        }
+        return undefined;
+    }
+
+    private resolveSessionItems(itemIds: readonly number[]): Item[] {
+        return itemIds.map(itemId => this.resolveSessionItem(itemId)).filter((item): item is Item => item !== undefined);
+    }
+
+    private normalSemantic(slotIndex: number): SectionSemantic {
+        if (slotIndex === -1) return "base";
+        const component = this.recipe?.components[slotIndex];
+        return component && component.consumedAmount <= 0 ? "tool" : "consumed";
+    }
+
+    private createNormalSelectionMap(): Map<number, Item[]> {
+        const entries: Array<readonly [number, Item[]]> = [];
+        if (this.selectionSnapshot.normal.baseIds.length > 0) entries.push([-1, this.resolveSessionItems(this.selectionSnapshot.normal.baseIds)]);
+        for (const slot of this.selectionSnapshot.normal.slots) {
+            if (slot.selectedIds.length > 0) entries.push([slot.slotIndex, this.resolveSessionItems(slot.selectedIds)]);
+        }
+        return new SessionBackedMap(entries, (slotIndex, items) => {
+            this.selectionController.setNormalSelection(slotIndex, this.normalSemantic(slotIndex), getItemIds(items, item => getItemId(item)));
+        }, () => {
+            this.selectionController.setNormalSelection(-1, "base", []);
+            for (let slotIndex = 0; slotIndex < (this.recipe?.components.length ?? 0); slotIndex++) {
+                this.selectionController.setNormalSelection(slotIndex, this.normalSemantic(slotIndex), []);
+            }
+        });
+    }
+
+    private createSplitSelectionMap(): Map<number, INormalSplitSelection> {
+        const entries = this.selectionSnapshot.normal.slots
+            .filter(slot => slot.consumedIds.length > 0 || slot.usedIds.length > 0)
+            .map(slot => [slot.slotIndex, {
+                consumed: this.resolveSessionItems(slot.consumedIds),
+                used: this.resolveSessionItems(slot.usedIds),
+            }] as const);
+        return new SessionBackedMap(entries, (slotIndex, selection) => {
+            this.selectionController.setNormalSelection(slotIndex, "consumed", getItemIds(selection.consumed, item => getItemId(item)));
+            this.selectionController.setNormalSelection(slotIndex, "used", getItemIds(selection.used, item => getItemId(item)));
+        }, () => {
+            for (let slotIndex = 0; slotIndex < (this.recipe?.components.length ?? 0); slotIndex++) {
+                this.selectionController.setNormalSelection(slotIndex, "consumed", []);
+                this.selectionController.setNormalSelection(slotIndex, "used", []);
+            }
+        });
+    }
+
+    private createBulkPinnedMap(semantic: "used" | "tool"): Map<number, Item[]> {
+        const source = semantic === "used" ? this.selectionSnapshot.bulk.pinnedUsed : this.selectionSnapshot.bulk.pinnedTools;
+        const entries = source.map(selection => [selection.slotIndex, this.resolveSessionItems(selection.itemIds)] as const);
+        return new SessionBackedMap(entries, (slotIndex, items) => {
+            this.selectionController.setBulkPinnedSelection(slotIndex, semantic, getItemIds(items, item => getItemId(item)));
+        }, () => {
+            for (const selection of source) this.selectionController.setBulkPinnedSelection(selection.slotIndex, semantic, []);
+        });
+    }
+
+    private createBulkExcludedMap(): Map<number, Set<number>> {
+        const entries = this.selectionSnapshot.bulk.excluded.map(selection => [selection.slotIndex, new Set(selection.itemIds)] as const);
+        return new SessionBackedMap(entries, (slotIndex, itemIds) => this.selectionController.setBulkExcluded(slotIndex, [...itemIds]), () => {
+            for (const selection of this.selectionSnapshot.bulk.excluded) this.selectionController.setBulkExcluded(selection.slotIndex, []);
+        });
+    }
+
     /** Call when the mod unloads to clean up listeners and observers. */
     public destroyListeners(): void {
         this.destroyed = true;
@@ -1472,12 +1605,8 @@ export default class BetterCraftingPanel extends Component {
             clearTimeout(this._inventoryRefreshTimer);
             this._inventoryRefreshTimer = null;
         }
-        for (const state of this.sectionFilterStates.values()) {
-            if (state.debounceTimer !== null) {
-                clearTimeout(state.debounceTimer);
-                state.debounceTimer = null;
-            }
-        }
+        for (const timer of this.sectionFilterDebounceTimers.values()) clearTimeout(timer);
+        this.sectionFilterDebounceTimers.clear();
         this._inventoryRefreshQueued = false;
         this.bcTooltipEl?.remove();
         this.bcTooltipEl = null;
@@ -1489,48 +1618,21 @@ export default class BetterCraftingPanel extends Component {
         this._sectionResizeObserver = undefined;
         for (const timeout of this.validationMessageTimers.values()) clearTimeout(timeout);
         this.validationMessageTimers.clear();
+        this.resetWindowSessionState();
     }
 
     private clearSectionFilterStates(): void {
-        for (const state of this.sectionFilterStates.values()) {
-            if (state.debounceTimer !== null) {
-                clearTimeout(state.debounceTimer);
-                state.debounceTimer = null;
-            }
-        }
-        this.sectionFilterStates.clear();
+        for (const timer of this.sectionFilterDebounceTimers.values()) clearTimeout(timer);
+        this.sectionFilterDebounceTimers.clear();
     }
 
     private resetWindowSessionState(): void {
-        this.selectedItems.clear();
-        this.splitSelectedItems.clear();
-        this._pendingSelectionIds = null;
-        this._pendingSplitSelectionIds = null;
-        this.explicitSelections.clear();
-        this.normalRenderReservations.clear();
+        this.selectionController.reset();
         this.sectionCounters.clear();
-        this.pendingSectionReselectKeys.clear();
-        this.pendingSortReselectKeys.clear();
         this.clearSectionFilterStates();
-
-        this.bulkExcludedIds.clear();
-        this.bulkPreserveDurabilityBySlot.clear();
-        this.bulkPinnedToolSelections.clear();
-        this.bulkPinnedUsedSelections.clear();
-        this.allowProtectedBulkItems = false;
-        this._lastBulkItemType = 0;
-        this.bulkQuantity = 1;
         if (this.bulkQtyInputEl) this.bulkQtyInputEl.value = "1";
         this._bulkContentDirty = true;
-        this.lastBulkResolutionMessage = undefined;
-
-        this.dismantleExcludedIds.clear();
         this.dismantleDescription = undefined;
-        this.dismantleRequiredSelection = undefined;
-        this.dismantleSelectedItemType = undefined;
-        this.dismantleTargetsManuallyEdited = false;
-        this.preserveDismantleRequiredDurability = true;
-        this.allowProtectedDismantleItems = false;
         this.syncProtectedItemsToggle();
     }
 
@@ -1633,32 +1735,12 @@ export default class BetterCraftingPanel extends Component {
         }
     }
 
-    private reserveItemsForRole(reservations: Map<number, SelectionReservationRole>, items: readonly Item[], role: SelectionReservationRole): void {
-        for (const item of items) {
-            const itemId = getItemId(item);
-            if (itemId !== undefined && !reservations.has(itemId)) {
-                reservations.set(itemId, role);
-            }
-        }
-    }
-
     private getReservationConflict(reservations: ReadonlyMap<number, SelectionReservationRole>, item: Item, currentRole: SelectionReservationRole): SelectionReservationRole | undefined {
         const itemId = getItemId(item);
         if (itemId === undefined) return undefined;
 
         const reservedRole = reservations.get(itemId);
         return reservedRole !== undefined && reservedRole !== currentRole ? reservedRole : undefined;
-    }
-
-    private repairSelectedItemsForRole(
-        selectedItems: readonly Item[],
-        candidates: readonly Item[],
-        maxCount: number,
-        reservations: ReadonlyMap<number, SelectionReservationRole>,
-        role: SelectionReservationRole,
-        forceTopVisible = false,
-    ): Item[] {
-        return repairSelectedItemsForRole(selectedItems, candidates, maxCount, reservations, role, getItemId, forceTopVisible);
     }
 
     private hasDuplicateItemIds(items: readonly Item[]): boolean {
@@ -1800,27 +1882,6 @@ export default class BetterCraftingPanel extends Component {
         };
     }
 
-    private serializeSlotSelection(slotIndex: number, type: ItemType | ItemTypeGroup, requiredAmount: number): ISelectionSlotIds | undefined {
-        const component = this.recipe?.components[slotIndex];
-        const candidates = component && isSplitConsumption(component.requiredAmount, component.consumedAmount)
-            ? this.mergeVisibleSplitCandidates(slotIndex, this.findMatchingItems(type))
-            : this.getFilteredSortedSectionItems(
-                "normal",
-                slotIndex,
-                component && component.consumedAmount <= 0 ? "tool" : "consumed",
-                this.findMatchingItems(type),
-            );
-        const resolved = component
-            ? this.resolveComponentSelection(slotIndex, component, candidates, requiredAmount)
-            : undefined;
-        if (!resolved) return undefined;
-
-        return {
-            slotIndex,
-            itemIds: getItemIds(resolved.items, item => getItemId(item)),
-        };
-    }
-
     public serializeCraftSelectionRequest(requestId: number): ICraftSelectionRequest | undefined {
         this.debugLog("SerializeCraftSelectionRequest", {
             requestId,
@@ -1829,46 +1890,12 @@ export default class BetterCraftingPanel extends Component {
         });
         if (!this.itemType || !this.recipe) return undefined;
 
-        const slotSelections: ISelectionSlotIds[] = [];
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const selection = this.serializeSlotSelection(i, this.recipe.components[i].type, this.recipe.components[i].requiredAmount);
-            if (!selection) return undefined;
-            slotSelections.push(selection);
+        this.normalizeNormalSelectionsForRender();
+        const sessionRequest = this.selectionController.serializeCraft(requestId);
+        if ("reason" in sessionRequest) {
+            return this.showSelectionChangedError(this.getSelectionFailureMessage(sessionRequest));
         }
-
-        let baseItemId: number | undefined;
-        if (this.recipe.baseComponent !== undefined) {
-            const baseCandidates = this.getFilteredSortedSectionItems("normal", -1, "base", this.findMatchingItems(this.recipe.baseComponent));
-            const sanitizedBase = this.sanitizeSelectedItems(this.selectedItems.get(-1) ?? [], baseCandidates, 1);
-            const selectedBase = sanitizedBase[0];
-            baseItemId = getItemId(selectedBase);
-            if (baseItemId === undefined) {
-                return this.showSelectionChangedError(this.getSelectionFailureMessage({
-                    reason: "baseUnavailable",
-                    slotIndex: -1,
-                    itemTypeOrGroup: this.recipe.baseComponent as number,
-                    candidateItemIds: baseCandidates.map(item => getItemId(item)).filter((id): id is number => id !== undefined),
-                }));
-            }
-            this.selectedItems.set(-1, [selectedBase]);
-        }
-
-        const selectedIdsForRequest: number[] = [];
-        for (const selection of slotSelections) {
-            selectedIdsForRequest.push(...selection.itemIds);
-        }
-        if (baseItemId !== undefined) selectedIdsForRequest.push(baseItemId);
-        if (this.hasDuplicateIds(selectedIdsForRequest)) {
-            return this.showSelectionChangedError(this.getSelectionFailureMessage({ reason: "duplicateSelection" }));
-        }
-
-        return {
-            protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION,
-            requestId,
-            itemType: this.itemType,
-            slotSelections,
-            baseItemId,
-        };
+        return sessionRequest;
     }
 
     private resolveCurrentCraftSelection(): IResolvedNormalCraftSelection | undefined {
@@ -1944,49 +1971,12 @@ export default class BetterCraftingPanel extends Component {
         });
         if (!this.itemType || !this.recipe) return undefined;
 
-        const excludedIds = [...this.getBulkExcludedIds()];
-        if (!this.prepareBulkPinnedSelections(new Set<number>(excludedIds))) return this.showSelectionChangedError();
-
-        for (const [slotIndex, items] of this.bulkPinnedToolSelections) {
-            const component = this.recipe.components[slotIndex];
-            if (!component) continue;
-
-            const candidates = this.getFilteredSortedSectionItems("bulk", slotIndex, "tool", this.findMatchingItems(component.type));
-            const sanitized = this.sanitizeSelectedItems(items, candidates, component.requiredAmount);
-            if (sanitized.length < component.requiredAmount) return this.showSelectionChangedError();
-            this.bulkPinnedToolSelections.set(slotIndex, sanitized);
+        this.normalizeBulkSelectionsForRender();
+        const sessionRequest = this.selectionController.serializeBulk(requestId, quantity);
+        if ("reason" in sessionRequest) {
+            return this.showSelectionChangedError(this.getSelectionFailureMessage(sessionRequest));
         }
-
-        for (const [slotIndex, items] of this.bulkPinnedUsedSelections) {
-            const component = this.recipe.components[slotIndex];
-            if (!component) continue;
-
-            const candidates = this.getFilteredSortedSectionItems("bulk", slotIndex, "used", this.findMatchingItems(component.type)).filter(candidate => {
-                const candidateId = getItemId(candidate);
-                return candidateId === undefined || !(this.bulkExcludedIds.get(slotIndex)?.has(candidateId) ?? false);
-            });
-            const sanitized = this.sanitizeSelectedItems(items, candidates, getUsedSelectionCount(component.requiredAmount, component.consumedAmount));
-            if (sanitized.length < getUsedSelectionCount(component.requiredAmount, component.consumedAmount)) return this.showSelectionChangedError();
-            this.bulkPinnedUsedSelections.set(slotIndex, sanitized);
-        }
-
-        return {
-            protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION,
-            requestId,
-            itemType: this.itemType,
-            quantity,
-            excludedIds,
-            pinnedToolSelections: [...this.bulkPinnedToolSelections.entries()].map(([slotIndex, items]) => ({
-                slotIndex,
-                itemIds: items.map(getItemId).filter((id): id is number => id !== undefined),
-            })),
-            pinnedUsedSelections: [...this.bulkPinnedUsedSelections.entries()].map(([slotIndex, items]) => ({
-                slotIndex,
-                itemIds: items.map(getItemId).filter((id): id is number => id !== undefined),
-            })),
-            unsafeCrafting: !this.safeCraftingEnabled,
-            allowProtectedItems: this.allowProtectedBulkItems,
-        };
+        return sessionRequest;
     }
 
     public serializeDismantleRequest(requestId: number, quantity: number): IDismantleRequest | undefined {
@@ -1999,33 +1989,15 @@ export default class BetterCraftingPanel extends Component {
         });
         if (!this.dismantleSelectedItemType || !this.dismantleDescription) return undefined;
 
-        const targets = this.sanitizeSelectedItems(this.getIncludedDismantleItems().slice(0, quantity), this.findMatchingItems(this.dismantleSelectedItemType), quantity);
-        const targetItemIds = targets.map(getItemId).filter((id): id is number => id !== undefined);
-        if (targetItemIds.length === 0) return this.showSelectionChangedError();
-
-        let requiredItemId: number | undefined;
-        if (this.dismantleRequiredSelection) {
-            const requiredCandidates = this.dismantleDescription.required
-                ? this.getFilteredSortedSectionItems("dismantle", -2, "tool", this.findMatchingItems(this.dismantleDescription.required))
-                : undefined;
-            const sanitizedRequired = this.sanitizeSelectedItems([this.dismantleRequiredSelection], requiredCandidates, 1);
-            const requiredItem = sanitizedRequired[0];
-            requiredItemId = getItemId(requiredItem);
-            if (requiredItemId === undefined) return this.showSelectionChangedError();
-            if (targetItemIds.includes(requiredItemId)) {
-                return this.showSelectionChangedError(this.getSelectionFailureMessage({ reason: "duplicateSelection" }));
-            }
-            this.dismantleRequiredSelection = requiredItem;
+        this.selectionController.setDismantleTargets(
+            getItemIds(this.getIncludedDismantleItems().slice(0, quantity), item => getItemId(item)),
+            this.selectionSnapshot.dismantle.targetsManuallyEdited,
+        );
+        const sessionRequest = this.selectionController.serializeDismantle(requestId, quantity);
+        if ("reason" in sessionRequest) {
+            return this.showSelectionChangedError(this.getSelectionFailureMessage(sessionRequest));
         }
-
-        return {
-            protocolVersion: BETTER_CRAFTING_PROTOCOL_VERSION,
-            requestId,
-            itemType: this.dismantleSelectedItemType,
-            targetItemIds,
-            requiredItemId,
-            allowProtectedItems: this.allowProtectedDismantleItems,
-        };
+        return sessionRequest;
     }
 
     public openDismantle(item: Item): void {
@@ -2041,9 +2013,9 @@ export default class BetterCraftingPanel extends Component {
         this.dismantleSelectedItemType = itemType;
         this.dismantleDescription = dismantle;
         this.bulkQuantity = 1;
-        this.dismantleExcludedIds.clear();
-        this.dismantleTargetsManuallyEdited = false;
-        this.dismantleRequiredSelection = undefined;
+        this.selectionController.setDismantleExcluded([]);
+        this.selectionController.setDismantleTargets([], false);
+        this.selectionController.setDismantleRequiredSelection(undefined);
         this.preserveDismantleRequiredDurability = true;
         this.resetSafeCraftingEnabled();
         this.buildDismantleContent();
@@ -2052,6 +2024,23 @@ export default class BetterCraftingPanel extends Component {
     private applyPanelModeLayout(): void {
         if (!this.canAccessElements()) return;
 
+        const chrome = getPanelChrome(this.panelMode, this.activeTab);
+        this.element.classList.remove("bc-panel-craft", "bc-panel-normal", "bc-panel-bulk", "bc-panel-dismantle");
+        this.element.classList.add(...chrome.panelClasses);
+        this.normalTabBtn.className = chrome.normalTabClasses.join(" ");
+        this.bulkTabBtn.className = chrome.bulkTabClasses.join(" ");
+        this.craftFrame.classes.remove("bc-craft-frame-neutral");
+        this.craftFrame.classes.add(...chrome.frameClasses);
+        this.normalFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
+        this.bulkFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
+        const activeFooter = this.panelMode === "craft" && this.activeTab === "normal"
+            ? this.normalFooter
+            : this.bulkFooter;
+        activeFooter.classes.add(...chrome.footerClasses);
+        if (this.bulkSafeToggleWrap) {
+            this.bulkSafeToggleWrap.style.display = chrome.safeTogglePlacement === "bulk-footer" ? "" : "none";
+        }
+
         if (this.panelMode === "dismantle") {
             this.tabBar.style.display = "none";
             this.closeBtn.style.display = "";
@@ -2059,28 +2048,23 @@ export default class BetterCraftingPanel extends Component {
             this.normalFooter.style.set("display", "none");
             this.bulkBody.style.set("display", "flex");
             this.bulkFooter.style.set("display", "flex");
-            this.element.classList.remove("bc-panel-bulk");
-            this.element.classList.add("bc-panel-dismantle");
             this.bulkCraftBtnEl?.setText(TranslationImpl.generator("Dismantle"));
             return;
         }
 
         this.tabBar.style.display = "";
         this.closeBtn.style.display = "";
-        this.element.classList.remove("bc-panel-dismantle");
         this.bulkCraftBtnEl?.setText(TranslationImpl.generator("Bulk Craft"));
         if (this.activeTab === "bulk") {
             this.normalBody.style.set("display", "none");
             this.normalFooter.style.set("display", "none");
             this.bulkBody.style.set("display", "flex");
             this.bulkFooter.style.set("display", "flex");
-            this.element.classList.add("bc-panel-bulk");
         } else {
             this.normalBody.style.set("display", "flex");
             this.normalFooter.style.set("display", "flex");
             this.bulkBody.style.set("display", "none");
             this.bulkFooter.style.set("display", "none");
-            this.element.classList.remove("bc-panel-bulk");
         }
     }
 
@@ -2092,23 +2076,29 @@ export default class BetterCraftingPanel extends Component {
             return;
         }
         this.activeTab = tab;
+        const chrome = getPanelChrome("craft", tab);
+        this.normalTabBtn.className = chrome.normalTabClasses.join(" ");
+        this.bulkTabBtn.className = chrome.bulkTabClasses.join(" ");
+        this.element.classList.remove("bc-panel-normal", "bc-panel-bulk");
+        this.element.classList.add(...chrome.panelClasses);
+        this.normalFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
+        this.bulkFooter.classes.remove("bc-normal-footer", "bc-bulk-footer", "bc-dismantle-footer");
+        const activeFooter = tab === "normal" ? this.normalFooter : this.bulkFooter;
+        activeFooter.classes.add(...chrome.footerClasses);
+        if (this.bulkSafeToggleWrap) {
+            this.bulkSafeToggleWrap.style.display = chrome.safeTogglePlacement === "bulk-footer" ? "" : "none";
+        }
 
         if (tab === "normal") {
-            this.normalTabBtn.classList.add("bc-tab-active");
-            this.bulkTabBtn.classList.remove("bc-tab-active");
             this.normalBody.style.set("display", "flex");
             this.normalFooter.style.set("display", "flex");
             this.bulkBody.style.set("display", "none");
             this.bulkFooter.style.set("display", "none");
-            this.element.classList.remove("bc-panel-bulk");
         } else {
-            this.bulkTabBtn.classList.add("bc-tab-active");
-            this.normalTabBtn.classList.remove("bc-tab-active");
             this.normalBody.style.set("display", "none");
             this.normalFooter.style.set("display", "none");
             this.bulkBody.style.set("display", "flex");
             this.bulkFooter.style.set("display", "flex");
-            this.element.classList.add("bc-panel-bulk");
             if (this._bulkContentDirty) {
                 this.buildBulkContent();
             }
@@ -2132,19 +2122,21 @@ export default class BetterCraftingPanel extends Component {
     }
 
     public hidePanel() {
-        // If a bulk craft is active, abort it before hiding.
-        if (this.bulkCrafting) this.onBulkAbortCallback?.();
-        this.onPanelHideCallback?.();
-        // Stop watching inventory — no point refreshing a hidden dialog.
-        this._unsubscribeInventoryWatch();
-        if (this._inventoryRefreshTimer !== null) {
-            clearTimeout(this._inventoryRefreshTimer);
-            this._inventoryRefreshTimer = null;
-        }
-        this.resetWindowSessionState();
-        this.resetSafeCraftingEnabled();
-        this.resetHelpBoxStates();
-        this.panelMode = "craft";
+        closePanelSession({
+            abortActive: () => { if (this.bulkCrafting) this.onBulkAbortCallback?.(); },
+            notifyHide: () => this.onPanelHideCallback?.(),
+            stopWatching: () => {
+                this._unsubscribeInventoryWatch();
+                if (this._inventoryRefreshTimer !== null) {
+                    clearTimeout(this._inventoryRefreshTimer);
+                    this._inventoryRefreshTimer = null;
+                }
+            },
+            resetSession: () => this.resetWindowSessionState(),
+            resetSafety: () => this.resetSafeCraftingEnabled(),
+            resetHelp: () => this.resetHelpBoxStates(),
+            resetMode: () => { this.panelMode = "craft"; },
+        });
         this.applyPanelModeLayout();
         this.style.set("display", "none");
         this._inventoryRefreshQueued = false;
@@ -2173,7 +2165,7 @@ export default class BetterCraftingPanel extends Component {
         if (this.bulkSafeToggleWrap) this.bulkSafeToggleWrap.style.display = "none";
         if (this.bulkQtyRow) this.bulkQtyRow.style.display = "none";
         if (this.bulkProgressEl) {
-            this.bulkProgressEl.textContent = `${verb} 0 / ${total}`;
+            this.bulkProgressEl.textContent = getProgressPresentation(0, total, verb).text;
             this.bulkProgressEl.style.display = "";
         }
         if (this.bulkStopBtn) this.bulkStopBtn.style.set("display", "");
@@ -2182,7 +2174,7 @@ export default class BetterCraftingPanel extends Component {
     /** Update the progress label after each craft iteration. */
     public setBulkProgress(current: number, total: number, verb = this.bulkProgressVerb): void {
         if (this.bulkProgressEl) {
-            this.bulkProgressEl.textContent = `${verb} ${current} / ${total}`;
+            this.bulkProgressEl.textContent = getProgressPresentation(current, total, verb).text;
         }
     }
 
@@ -2191,7 +2183,10 @@ export default class BetterCraftingPanel extends Component {
         if (this.bulkStopBtn) this.bulkStopBtn.style.set("display", "none");
         if (this.bulkProgressEl) this.bulkProgressEl.style.display = "none";
         if (this.bulkCraftBtnEl) this.bulkCraftBtnEl.style.set("display", "");
-        if (this.bulkSafeToggleWrap) this.bulkSafeToggleWrap.style.display = "";
+        if (this.bulkSafeToggleWrap) {
+            const chrome = getPanelChrome(this.panelMode, this.activeTab);
+            this.bulkSafeToggleWrap.style.display = chrome.safeTogglePlacement === "bulk-footer" ? "" : "none";
+        }
         if (this.bulkQtyRow) this.bulkQtyRow.style.display = "";
         this._bulkContentDirty = true;
         this.flushQueuedInventoryRefresh(false);
@@ -2233,17 +2228,18 @@ export default class BetterCraftingPanel extends Component {
     public updateRecipe(itemType: number, clearResults = true, preserveScroll = false) {
         this.panelMode = "craft";
         this.applyPanelModeLayout();
-        this.itemType = itemType;
-        const pendingIds = clearResults ? this._pendingSelectionIds : (this._pendingSelectionIds ?? this.collectCurrentNormalSelectionIds());
-        const pendingSplitIds = clearResults ? this._pendingSplitSelectionIds : (this._pendingSplitSelectionIds ?? this.collectCurrentSplitSelectionIds());
-        this._pendingSelectionIds = null;
-        this._pendingSplitSelectionIds = null;
-
-        this.selectedItems.clear();
-        this.splitSelectedItems.clear();
-
         const desc = itemDescriptions[itemType as ItemType];
         this.recipe = desc?.recipe;
+        this.selectionController.configureCraft(
+            itemType,
+            this.recipe?.components.map((component, slotIndex) => ({
+                slotIndex,
+                itemTypeOrGroup: component.type as number,
+                requiredAmount: component.requiredAmount,
+                consumedAmount: component.consumedAmount,
+            })) ?? [],
+            this.recipe?.baseComponent as number | undefined,
+        );
 
         // Mark bulk content dirty whenever recipe changes.
         this._bulkContentDirty = true;
@@ -2254,33 +2250,6 @@ export default class BetterCraftingPanel extends Component {
             this.normalScrollInner.append(noRecipe);
             this.updateCraftButtonState();
             return;
-        }
-
-        // Pre-populate selections before building sections.
-        if (this.recipe!.baseComponent !== undefined) {
-            const items = this.getFilteredSortedSectionItems("normal", -1, "base", this.findMatchingItems(this.recipe.baseComponent));
-            const pre = this.getPreSelectedItems(items, 1, pendingIds?.get(-1));
-            if (pre.length) this.selectedItems.set(-1, pre);
-        }
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const component = this.recipe.components[i];
-            if (isSplitConsumption(component.requiredAmount, component.consumedAmount)) {
-                const usedItems = this.getFilteredSortedSectionItems("normal", i, "used", this.findMatchingItems(component.type));
-                const consumedItems = this.getFilteredSortedSectionItems("normal", i, "consumed", this.findMatchingItems(component.type));
-                const repairedSplit = this.repairSplitSelection(i, component, usedItems, consumedItems, pendingSplitIds?.get(i));
-                if (repairedSplit.consumed.length || repairedSplit.used.length) {
-                    this.setSplitSelection(i, repairedSplit.consumed, repairedSplit.used);
-                }
-                continue;
-            }
-
-            const semantic: SectionSemantic = component.consumedAmount <= 0 ? "tool" : "consumed";
-            const items = this.getFilteredSortedSectionItems("normal", i, semantic, this.findMatchingItems(component.type));
-            const pre = this.getPreSelectedItems(items, component.requiredAmount, pendingIds?.get(i));
-            if (pre.length) {
-                this.clearSplitSelection(i);
-                this.selectedItems.set(i, pre);
-            }
         }
 
         this.rebuildNormalContent(preserveScroll);
@@ -2294,11 +2263,6 @@ export default class BetterCraftingPanel extends Component {
     public refreshNormalCraftView(preserveScroll = true, preserveSelections = true): void {
         if (this.itemType === undefined) return;
 
-        if (preserveSelections) {
-            this._pendingSelectionIds = this.collectCurrentNormalSelectionIds();
-            this._pendingSplitSelectionIds = this.collectCurrentSplitSelectionIds();
-        }
-
         this.updateRecipe(this.itemType, !preserveSelections, preserveScroll);
     }
 
@@ -2306,10 +2270,9 @@ export default class BetterCraftingPanel extends Component {
         if (!this.recipe) return;
 
         if (!preserveSelections) {
-            this.bulkExcludedIds.clear();
-            this.bulkPreserveDurabilityBySlot.clear();
-            this.bulkPinnedToolSelections.clear();
-            this.bulkPinnedUsedSelections.clear();
+            for (const selection of this.selectionSnapshot.bulk.excluded) this.selectionController.setBulkExcluded(selection.slotIndex, []);
+            for (const selection of this.selectionSnapshot.bulk.pinnedTools) this.selectionController.setBulkPinnedSelection(selection.slotIndex, "tool", []);
+            for (const selection of this.selectionSnapshot.bulk.pinnedUsed) this.selectionController.setBulkPinnedSelection(selection.slotIndex, "used", []);
         }
 
         this._bulkContentDirty = true;
@@ -2324,9 +2287,9 @@ export default class BetterCraftingPanel extends Component {
             itemType: this.dismantleSelectedItemType,
         });
         if (!preserveSelections) {
-            this.dismantleExcludedIds.clear();
-            this.dismantleTargetsManuallyEdited = false;
-            this.dismantleRequiredSelection = undefined;
+            this.selectionController.setDismantleExcluded([]);
+            this.selectionController.setDismantleTargets([], false);
+            this.selectionController.setDismantleRequiredSelection(undefined);
         }
 
         this.buildDismantleContent(preserveScroll);
@@ -2457,24 +2420,6 @@ export default class BetterCraftingPanel extends Component {
         return merged;
     }
 
-    private getPreSelectedItems(items: Item[], maxCount: number, pendingIds?: readonly number[] | null): Item[] {
-        if (pendingIds?.length) {
-            const restored = this.getItemsByOrderedIds(items, pendingIds, maxCount);
-            if (restored.length >= maxCount) return restored.slice(0, maxCount);
-            // Some previously-selected items survive (e.g. tool slots) but not enough to fill
-            // the requirement — supplement with other available items rather than returning short.
-            if (restored.length > 0) {
-                const restoredIds = new Set(restored.map(item => getItemId(item)).filter((id): id is number => id !== undefined));
-                const extras = items.filter(item => {
-                    const itemId = getItemId(item);
-                    return itemId === undefined || !restoredIds.has(itemId);
-                });
-                return [...restored, ...extras].slice(0, maxCount);
-            }
-        }
-        return items.slice(0, maxCount);
-    }
-
     private getSplitSelection(slotIndex: number): INormalSplitSelection {
         return this.splitSelectedItems.get(slotIndex) ?? { consumed: [], used: [] };
     }
@@ -2482,23 +2427,11 @@ export default class BetterCraftingPanel extends Component {
     private setSplitSelection(slotIndex: number, consumed: Item[], used: Item[]): void {
         const nextSelection = { consumed: [...consumed], used: [...used] };
         this.splitSelectedItems.set(slotIndex, nextSelection);
-        this.selectedItems.set(slotIndex, [...nextSelection.consumed, ...nextSelection.used]);
     }
 
     private clearSplitSelection(slotIndex: number): void {
-        this.splitSelectedItems.delete(slotIndex);
-    }
-
-    private collectCurrentSplitSelectionIds(): Map<number, { consumedIds: number[]; usedIds: number[] }> {
-        const pending = new Map<number, { consumedIds: number[]; usedIds: number[] }>();
-        for (const [slotIndex, selection] of this.splitSelectedItems) {
-            pending.set(slotIndex, {
-                consumedIds: selection.consumed.map(item => getItemId(item)).filter((id): id is number => id !== undefined),
-                usedIds: selection.used.map(item => getItemId(item)).filter((id): id is number => id !== undefined),
-            });
-        }
-
-        return pending;
+        this.selectionController.setNormalSelection(slotIndex, "consumed", []);
+        this.selectionController.setNormalSelection(slotIndex, "used", []);
     }
 
     private repairSplitSelection(
@@ -2520,68 +2453,35 @@ export default class BetterCraftingPanel extends Component {
 
     private normalizeNormalSelectionsForRender(): void {
         if (!this.recipe) return;
-
-        const repairRole = (
-            slotIndex: number,
-            semantic: SectionSemantic,
-            role: SelectionReservationRole,
-            current: readonly Item[],
-            candidates: readonly Item[],
-            maxCount: number,
-        ): Item[] => {
-            const forceTopVisible = this.shouldReselectSection("normal", slotIndex, semantic)
-                || this.shouldReselectSectionForSort("normal", slotIndex, semantic);
-            const repaired = this.repairSelectedItemsForRole(current, candidates, maxCount, this.normalRenderReservations, role, forceTopVisible);
-            this.clearSectionReselect("normal", slotIndex, semantic);
-            this.clearSectionSortReselect("normal", slotIndex, semantic);
-            this.pruneExplicitSelection("normal", slotIndex, semantic, repaired);
-            this.reserveItemsForRole(this.normalRenderReservations, repaired, role);
-            return repaired;
+        const sections: ISelectionInventory["sections"][number][] = [];
+        const appendSection = (slotIndex: number, semantic: SectionSemantic, items: readonly Item[]) => {
+            sections.push({
+                view: "normal",
+                slotIndex,
+                semantic,
+                itemIds: getItemIds(this.getFilteredSortedSectionItems("normal", slotIndex, semantic, items), item => getItemId(item)),
+                availableItemIds: getItemIds(items, item => getItemId(item)),
+            });
         };
-
-        const normalPrefix = `normal:${this.itemType ?? 0}:`;
-        const explicitEntries = [...this.explicitSelections.entries()].filter(([key]) => key.startsWith(normalPrefix));
-        this.normalRenderReservations = this.collectExplicitReservations(explicitEntries);
-
-        if (this.recipe.baseComponent !== undefined) {
-            const candidates = this.getFilteredSortedSectionItems("normal", -1, "base", this.findMatchingItems(this.recipe.baseComponent));
-            this.selectedItems.set(-1, repairRole(-1, "base", "base", this.selectedItems.get(-1) ?? [], candidates, 1));
+        if (this.recipe.baseComponent !== undefined) appendSection(-1, "base", this.findMatchingItems(this.recipe.baseComponent));
+        for (let slotIndex = 0; slotIndex < this.recipe.components.length; slotIndex++) {
+            const component = this.recipe.components[slotIndex];
+            const items = this.findMatchingItems(component.type);
+            if (component.consumedAmount > 0) appendSection(slotIndex, "consumed", items);
+            if (isSplitConsumption(component.requiredAmount, component.consumedAmount)) appendSection(slotIndex, "used", items);
+            if (component.consumedAmount <= 0) appendSection(slotIndex, "tool", items);
         }
-
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const component = this.recipe.components[i];
-            if (!isSplitConsumption(component.requiredAmount, component.consumedAmount)) continue;
-
-            const splitSelection = this.getSplitSelection(i);
-            const candidates = this.getFilteredSortedSectionItems("normal", i, "used", this.findMatchingItems(component.type));
-            const used = repairRole(i, "used", "used", splitSelection.used, candidates, getUsedSelectionCount(component.requiredAmount, component.consumedAmount));
-            this.setSplitSelection(i, splitSelection.consumed, used);
-        }
-
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const component = this.recipe.components[i];
-            if (component.consumedAmount > 0) continue;
-
-            const candidates = this.getFilteredSortedSectionItems("normal", i, "tool", this.findMatchingItems(component.type));
-            this.clearSplitSelection(i);
-            this.selectedItems.set(i, repairRole(i, "tool", "tool", this.selectedItems.get(i) ?? [], candidates, component.requiredAmount));
-        }
-
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const component = this.recipe.components[i];
-            if (component.consumedAmount <= 0) continue;
-
-            const candidates = this.getFilteredSortedSectionItems("normal", i, "consumed", this.findMatchingItems(component.type));
-            if (isSplitConsumption(component.requiredAmount, component.consumedAmount)) {
-                const splitSelection = this.getSplitSelection(i);
-                const consumed = repairRole(i, "consumed", "consumed", splitSelection.consumed, candidates, getConsumedSelectionCount(component.requiredAmount, component.consumedAmount));
-                this.setSplitSelection(i, consumed, splitSelection.used);
-                continue;
-            }
-
-            this.clearSplitSelection(i);
-            this.selectedItems.set(i, repairRole(i, "consumed", "consumed", this.selectedItems.get(i) ?? [], candidates, component.requiredAmount));
-        }
+        this.selectionController.refresh({
+            itemType: this.itemType,
+            baseItemTypeOrGroup: this.recipe.baseComponent as number | undefined,
+            components: this.recipe.components.map((component, slotIndex) => ({
+                slotIndex,
+                itemTypeOrGroup: component.type as number,
+                requiredAmount: component.requiredAmount,
+                consumedAmount: component.consumedAmount,
+            })),
+            sections,
+        });
     }
 
     private reportSelectionUnavailable(
@@ -2630,25 +2530,6 @@ export default class BetterCraftingPanel extends Component {
         }
 
         return { items: repairedItems };
-    }
-
-    private collectCurrentNormalSelectionIds(): Map<number, number[]> {
-        const pendingIds = new Map<number, number[]>();
-        for (const [slotIndex, items] of this.selectedItems) {
-            const orderedIds: number[] = [];
-            for (const item of items) {
-                const itemId = getItemId(item);
-                if (itemId !== undefined) {
-                    orderedIds.push(itemId);
-                }
-            }
-
-            if (orderedIds.length > 0) {
-                pendingIds.set(slotIndex, orderedIds);
-            }
-        }
-
-        return pendingIds;
     }
 
     // ── Text formatting ───────────────────────────────────────────────────────
@@ -2715,7 +2596,7 @@ export default class BetterCraftingPanel extends Component {
         const counter = this.sectionCounters.get(getSectionCounterKey(slotIndex, semantic));
         if (!counter) return;
         const count = this.getSelectedCountForSection(slotIndex, semantic);
-        counter.setText(TranslationImpl.generator(`${count}/${maxSelect}`));
+        counter.setText(TranslationImpl.generator(getSectionCounterText(count, maxSelect)));
         counter.style.set("color", count >= maxSelect ? "#33ff99" : "#c8bc8a");
         this.updateCraftButtonState();
     }
@@ -3080,11 +2961,11 @@ export default class BetterCraftingPanel extends Component {
         toggle.event.subscribe("toggle", (_: unknown, checked: boolean) => {
             if (this.panelMode === "dismantle") {
                 this.allowProtectedDismantleItems = checked;
-                this.dismantleTargetsManuallyEdited = false;
+                this.selectionController.setDismantleTargets([], false);
                 this.buildDismantleContent(false);
             } else {
                 this.allowProtectedBulkItems = checked;
-                this.bulkExcludedIds.clear();
+                for (const selection of this.selectionSnapshot.bulk.excluded) this.selectionController.setBulkExcluded(selection.slotIndex, []);
                 this.buildBulkContent(false, true);
             }
             this.syncProtectedItemsToggle();
@@ -3451,13 +3332,6 @@ export default class BetterCraftingPanel extends Component {
 
         // Only clear exclusions when the recipe actually changes — preserve them across
         // batches for the same recipe so the user doesn't have to re-exclude every time.
-        if (this.itemType !== this._lastBulkItemType) {
-            this.bulkExcludedIds.clear();
-            this.bulkPreserveDurabilityBySlot.clear();
-            this.bulkPinnedToolSelections.clear();
-            this.bulkPinnedUsedSelections.clear();
-            this._lastBulkItemType = this.itemType;
-        }
         this.normalizeBulkSelectionsForRender();
 
         this.buildOutputCard(this.itemType as ItemType, this.recipe, true);
@@ -3520,6 +3394,26 @@ export default class BetterCraftingPanel extends Component {
             this.restoreScrollPosition(this.bulkScrollContent, scrollTop, scrollLeft, preserveScroll);
             return;
         }
+
+        const targetItems = this.findMatchingItems(itemType);
+        const sections: ISelectionInventory["sections"][number][] = [{
+            view: "dismantle",
+            slotIndex: -1,
+            semantic: "consumed",
+            itemIds: getItemIds(this.getFilteredSortedSectionItems("dismantle", -1, "consumed", targetItems), item => getItemId(item)),
+            availableItemIds: getItemIds(targetItems, item => getItemId(item)),
+        }];
+        if (dismantle.required !== undefined) {
+            const requiredItems = this.findMatchingItems(dismantle.required);
+            sections.push({
+                view: "dismantle",
+                slotIndex: -2,
+                semantic: "tool",
+                itemIds: getItemIds(this.getFilteredSortedSectionItems("dismantle", -2, "tool", requiredItems), item => getItemId(item)),
+                availableItemIds: getItemIds(requiredItems, item => getItemId(item)),
+            });
+        }
+        this.selectionController.refresh({ itemType, components: [], sections });
 
         this.buildDismantleHeaderCard(itemType, dismantle);
         this.addDismantleHelpBox();
@@ -3627,15 +3521,6 @@ export default class BetterCraftingPanel extends Component {
 
         const items = this.findMatchingItems(required);
         const visibleItems = this.getFilteredSortedSectionItems("dismantle", -2, "tool", items);
-        const selectableItems = this.getSelectableDismantleRequiredItems(visibleItems);
-        if (this.shouldReselectSection("dismantle", -2, "tool") || this.shouldReselectSectionForSort("dismantle", -2, "tool")) {
-            this.dismantleRequiredSelection = selectableItems[0];
-            this.clearSectionReselect("dismantle", -2, "tool");
-            this.clearSectionSortReselect("dismantle", -2, "tool");
-        } else if (!this.dismantleRequiredSelection || !selectableItems.includes(this.dismantleRequiredSelection)) {
-            this.dismantleRequiredSelection = undefined;
-        }
-
         this.appendSectionHeader(labelRow, this.getTypeName(required), this.formatAvailableCount(visibleItems.length, items.length), "tool");
         this.appendDismantleDurabilityControls(labelRow);
         section.append(labelRow);
@@ -3664,17 +3549,18 @@ export default class BetterCraftingPanel extends Component {
                 (this.allowProtectedDismantleItems || !isItemProtected(item))
                 && !this.isReservedDismantleRequiredItem(item));
             const includedIds = new Set(eligibleVisibleItems.slice(0, this.bulkQuantity).map(item => getItemId(item)).filter((id): id is number => id !== undefined));
-            this.dismantleExcludedIds.clear();
+            const excludedIds: number[] = [];
             for (const item of items) {
                 const itemId = getItemId(item);
                 if (itemId === undefined) continue;
                 if ((!this.allowProtectedDismantleItems && isItemProtected(item))
                     || this.isReservedDismantleRequiredItem(item)
                     || !includedIds.has(itemId)) {
-                    this.dismantleExcludedIds.add(itemId);
+                    excludedIds.push(itemId);
                 }
             }
-            this.clearSectionReselect("dismantle", -1, "consumed");
+            this.selectionController.setDismantleExcluded(excludedIds);
+            this.selectionController.setDismantleTargets([...includedIds], false);
         } else {
             this.clearSectionReselect("dismantle", -1, "consumed");
         }
@@ -3869,19 +3755,12 @@ export default class BetterCraftingPanel extends Component {
 
     private getMaxUsesText(item: Item, perUseLoss: number, protect: boolean): string {
         if (perUseLoss <= 0) return "";
-        const maxUses = getRemainingDurabilityUses(item.durability, perUseLoss, protect);
-        if (maxUses >= Number.MAX_SAFE_INTEGER || maxUses <= 0) return "";
-        return `uses remaining ${maxUses}`;
+        return getRemainingUsesText(item.durability, perUseLoss, protect);
     }
 
     private appendRemainingUsesHint(parent: HTMLElement, item: Item, perUseLoss: number, protect: boolean): void {
         const text = this.getMaxUsesText(item, perUseLoss, protect);
-        if (!text) return;
-
-        const hint = document.createElement("span");
-        hint.style.cssText = "color:#7a6850;font-size:0.8em;margin-left:6px;white-space:nowrap;";
-        hint.textContent = text;
-        parent.appendChild(hint);
+        renderRemainingUsesHint(parent, text, () => document.createElement("span"));
     }
 
     private addDismantleTargetRow(parent: Component, item: Item): void {
@@ -3889,7 +3768,9 @@ export default class BetterCraftingPanel extends Component {
         const qualityColor = getQualityColor(item.quality);
         const lockedByRequired = this.isReservedDismantleRequiredItem(item);
         const locked = (!this.allowProtectedDismantleItems && isItemProtected(item)) || lockedByRequired;
-        if (locked && itemId !== undefined) this.dismantleExcludedIds.add(itemId);
+        if (locked && itemId !== undefined) {
+            this.selectionController.setDismantleExcluded([...this.dismantleExcludedIds, itemId]);
+        }
 
         const row = this.createSelectionRow(item, qualityColor, locked);
         const indicator = document.createElement("span");
@@ -3911,14 +3792,20 @@ export default class BetterCraftingPanel extends Component {
 
         if (!locked) {
             row.event.subscribe("activate", () => {
-                this.dismantleTargetsManuallyEdited = true;
-                if (itemId !== undefined && this.dismantleExcludedIds.has(itemId)) {
-                    this.dismantleExcludedIds.delete(itemId);
+                const excludedIds = this.dismantleExcludedIds;
+                if (itemId !== undefined && excludedIds.has(itemId)) {
+                    excludedIds.delete(itemId);
                 } else {
                     if (itemId !== undefined) {
-                        this.dismantleExcludedIds.add(itemId);
+                        excludedIds.add(itemId);
                     }
                 }
+                this.selectionController.setDismantleExcluded([...excludedIds]);
+                this.selectionController.setDismantleTargets(
+                    getItemIds(this.findMatchingItems(this.dismantleSelectedItemType!), candidate => getItemId(candidate))
+                        .filter(id => !excludedIds.has(id)),
+                    true,
+                );
                 const max = this.computeDismantleMax();
                 if (max > 0 && this.bulkQuantity > max) {
                     this.bulkQuantity = max;
@@ -4199,53 +4086,34 @@ export default class BetterCraftingPanel extends Component {
 
     private normalizeBulkSelectionsForRender(): void {
         if (!this.recipe) return;
-
-        const bulkPrefix = `bulk:${this.itemType ?? 0}:`;
-        const explicitEntries = [...this.explicitSelections.entries()].filter(([key]) => key.startsWith(bulkPrefix));
-        const reservations = this.collectExplicitReservations(explicitEntries);
-        const repairBulkRole = (
-            slotIndex: number,
-            type: ItemType | ItemTypeGroup,
-            semantic: "used" | "tool",
-            current: readonly Item[],
-            maxCount: number,
-        ): Item[] => {
-            const candidates = this.getFilteredSortedSectionItems("bulk", slotIndex, semantic, this.findMatchingItems(type)).filter(item => {
-                const itemId = getItemId(item);
-                return itemId !== undefined
-                    && (this.allowProtectedBulkItems || !isItemProtected(item))
-                    && (semantic !== "used" || !(this.bulkExcludedIds.get(slotIndex)?.has(itemId) ?? false));
-            });
-            const forceTopVisible = current.length === 0
-                || this.shouldReselectSection("bulk", slotIndex, semantic)
-                || this.shouldReselectSectionForSort("bulk", slotIndex, semantic);
-            const repaired = this.repairSelectedItemsForRole(current, candidates, maxCount, reservations, semantic, forceTopVisible);
-            this.clearSectionReselect("bulk", slotIndex, semantic);
-            this.clearSectionSortReselect("bulk", slotIndex, semantic);
-            this.pruneExplicitSelection("bulk", slotIndex, semantic, repaired);
-            this.reserveItemsForRole(reservations, repaired, semantic);
-            return repaired;
-        };
-
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const comp = this.recipe.components[i];
-            if (!isSplitConsumption(comp.requiredAmount, comp.consumedAmount)) continue;
-
-            this.bulkPinnedUsedSelections.set(
-                i,
-                repairBulkRole(i, comp.type, "used", this.bulkPinnedUsedSelections.get(i) ?? [], getUsedSelectionCount(comp.requiredAmount, comp.consumedAmount)),
+        const excludedIds = this.getBulkExcludedIds();
+        const sections = this.buildBulkCandidateOrder(excludedIds).map(section => {
+            const type = section.slotIndex === -1
+                ? this.recipe!.baseComponent
+                : this.recipe!.components[section.slotIndex]?.type;
+            const availableItemIds = type === undefined ? [] : getItemIds(
+                this.findMatchingItems(type).filter(item => this.allowProtectedBulkItems || !isItemProtected(item)),
+                item => getItemId(item),
             );
-        }
-
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const comp = this.recipe.components[i];
-            if (comp.consumedAmount > 0) continue;
-
-            this.bulkPinnedToolSelections.set(
-                i,
-                repairBulkRole(i, comp.type, "tool", this.bulkPinnedToolSelections.get(i) ?? [], comp.requiredAmount),
-            );
-        }
+            return {
+                view: "bulk" as const,
+                slotIndex: section.slotIndex,
+                semantic: section.semantic,
+                itemIds: section.itemIds,
+                availableItemIds,
+            };
+        });
+        this.selectionController.refresh({
+            itemType: this.itemType,
+            baseItemTypeOrGroup: this.recipe.baseComponent as number | undefined,
+            components: this.recipe.components.map((component, slotIndex) => ({
+                slotIndex,
+                itemTypeOrGroup: component.type as number,
+                requiredAmount: component.requiredAmount,
+                consumedAmount: component.consumedAmount,
+            })),
+            sections,
+        });
     }
 
     private addBulkItemRow(parent: Component, slotIndex: number, item: Item): void {
@@ -4328,7 +4196,7 @@ export default class BetterCraftingPanel extends Component {
         exclIndicator.textContent = reservedRole !== undefined ? this.getReservationRoleLabel(reservedRole) : isExcluded() ? "✗" : "";
         row.element.appendChild(exclIndicator);
 
-        this.bindTooltipRowHandlers(row, item, displayName, !autoExcluded && !isReservedSelection()
+        this.bindTooltipRowHandlers(row, item, displayName, canToggleRowSelection(autoExcluded, isReservedSelection())
             ? {
                 onEnter: () => {
                     if (!isExcluded()) {
@@ -4657,30 +4525,6 @@ export default class BetterCraftingPanel extends Component {
 
     // ── Bulk quantity helpers ─────────────────────────────────────────────────
 
-    private computeBulkDurabilityMaxFromSelection(selection: IBulkCraftSelection): number {
-        if (!this.recipe) return 0;
-
-        let durabilityMax = Number.MAX_SAFE_INTEGER;
-        for (let i = 0; i < this.recipe.components.length; i++) {
-            const comp = this.recipe.components[i];
-            const items = selection.slotSelections.get(i) ?? [];
-            const preserveDurability = this.bulkPreserveDurabilityBySlot.get(i) !== false;
-            const durabilityItems = isSplitConsumption(comp.requiredAmount, comp.consumedAmount)
-                ? items.slice(getConsumedSelectionCount(comp.requiredAmount, comp.consumedAmount))
-                : comp.consumedAmount <= 0
-                    ? items
-                    : [];
-            for (const item of durabilityItems) {
-                durabilityMax = Math.min(
-                    durabilityMax,
-                    getRemainingDurabilityUses(item.durability, getCraftDurabilityLoss(item), preserveDurability),
-                );
-            }
-        }
-
-        return durabilityMax;
-    }
-
     private prepareBulkPinnedSelections(excludedIds: Set<number>): boolean {
         if (!this.recipe) return false;
 
@@ -4721,35 +4565,30 @@ export default class BetterCraftingPanel extends Component {
             ? Number.MAX_SAFE_INTEGER
             : staminaCost > 0 ? Math.floor(currentStamina / staminaCost) : MAX_BULK_CRAFT_QUANTITY;
 
-        let materialMax = 0;
-        let durabilityMax = Number.MAX_SAFE_INTEGER;
         const excludedIds = this.getBulkExcludedIds();
-        const permanentlyConsumedIds = new Set<number>();
         const materialIterationCap = this.safeCraftingEnabled
             ? Math.max(1, Math.min(MAX_BULK_CRAFT_QUANTITY, staminaMax))
             : MAX_BULK_CRAFT_QUANTITY;
-        const candidateCache = this.createBulkCandidateCache();
-
-        for (let i = 0; i < materialIterationCap; i++) {
-            const selection = this.resolveBulkCraftSelection(this.itemType as ItemType, excludedIds, permanentlyConsumedIds, candidateCache);
-            if (!selection) break;
-
-            if (i === 0) {
-                durabilityMax = this.computeBulkDurabilityMaxFromSelection(selection);
-            }
-
-            for (const id of selection.permanentlyConsumedIds) {
-                permanentlyConsumedIds.add(id);
-            }
-
-            materialMax++;
+        const policyInput = this.createBulkPolicyInput(this.itemType as ItemType, excludedIds, new Set());
+        if (!policyInput) {
+            this.activeBulkCalculationRecorder = undefined;
+            return { staminaMax: 0, materialMax: 0, durabilityMax: 0 };
         }
-
-        if (materialMax === 0) durabilityMax = 0;
+        const limits = this.bulkSelectionPolicy.calculateLimits(policyInput, {
+            staminaMax,
+            materialIterationCap,
+            getDurabilityUses: (item, slotIndex) => getRemainingDurabilityUses(
+                item.durability,
+                getCraftDurabilityLoss(item),
+                this.bulkPreserveDurabilityBySlot.get(slotIndex) !== false,
+            ),
+        });
         if (recorder) {
             const uniqueCandidateIds = new Set<number>();
-            for (const candidates of candidateCache.values()) {
-                for (const item of candidates) {
+            const recipeTypes = [this.recipe.baseComponent, ...this.recipe.components.map(component => component.type)];
+            for (const type of recipeTypes) {
+                if (type === undefined) continue;
+                for (const item of this.findMatchingItems(type)) {
                     const itemId = getItemId(item);
                     if (itemId !== undefined) uniqueCandidateIds.add(itemId);
                 }
@@ -4757,7 +4596,11 @@ export default class BetterCraftingPanel extends Component {
             this.debugLog("BulkCalculationMetrics", recorder.finish(uniqueCandidateIds.size));
         }
         this.activeBulkCalculationRecorder = undefined;
-        return { staminaMax, materialMax, durabilityMax };
+        return {
+            staminaMax: limits.staminaMax,
+            materialMax: limits.materialMax,
+            durabilityMax: limits.durabilityMax,
+        };
     }
 
     /**
@@ -4801,11 +4644,7 @@ export default class BetterCraftingPanel extends Component {
     }
 
     private computeDismantleStaminaMax(): number {
-        if (!this.safeCraftingEnabled) return Number.MAX_SAFE_INTEGER;
-
-        const currentStamina = this.getCurrentStamina();
-
-        return Math.max(0, Math.floor(currentStamina));
+        return getDismantleStaminaMax(this.getCurrentStamina(), this.safeCraftingEnabled);
     }
 
     private computeDismantleMax(): number {
@@ -4822,7 +4661,7 @@ export default class BetterCraftingPanel extends Component {
                 this.preserveDismantleRequiredDurability,
             );
 
-        return Math.max(0, Math.min(targetMax, staminaMax, durabilityMax));
+        return getDismantleQuantityMax(targetMax, staminaMax, durabilityMax);
     }
 
     private hasDismantleDurabilityLimit(): boolean {
@@ -4852,15 +4691,6 @@ export default class BetterCraftingPanel extends Component {
         }
 
         return item === requiredItem;
-    }
-
-    private getSelectableDismantleRequiredItems(visibleItems: readonly Item[]): Item[] {
-        const currentSelection = this.dismantleRequiredSelection;
-        if (!currentSelection || !visibleItems.includes(currentSelection)) {
-            return [...visibleItems];
-        }
-
-        return visibleItems.filter(item => item === currentSelection || !this.isIncludedDismantleTargetItem(item));
     }
 
     private getIncludedDismantleTargetIds(): Set<number> {
@@ -5074,341 +4904,100 @@ export default class BetterCraftingPanel extends Component {
         return excludedIds;
     }
 
+    private createBulkPolicyInput(
+        itemType: ItemType,
+        excludedIds: ReadonlySet<number>,
+        permanentlyConsumedIds: ReadonlySet<number>,
+    ): IBulkIterationInput<Item> | undefined {
+        const recipe = itemDescriptions[itemType]?.recipe;
+        if (!recipe) return undefined;
+
+        return {
+            recipe: {
+                components: recipe.components.map(component => ({
+                    requiredAmount: component.requiredAmount,
+                    consumedAmount: component.consumedAmount,
+                    itemTypeOrGroup: component.type as number,
+                })),
+            },
+            baseCandidates: recipe.baseComponent === undefined
+                ? undefined
+                : this.getFilteredSortedSectionItems("bulk", -1, "base", this.findMatchingItems(recipe.baseComponent)),
+            candidates: (slotIndex, semantic) => {
+                const component = recipe.components[slotIndex];
+                return component
+                    ? this.getFilteredSortedSectionItems("bulk", slotIndex, semantic, this.findMatchingItems(component.type))
+                    : [];
+            },
+            pinnedToolSelections: new Map([...this.bulkPinnedToolSelections].map(([slotIndex, items]) => [
+                slotIndex,
+                getItemIds(items, item => getItemId(item)),
+            ])),
+            pinnedUsedSelections: new Map([...this.bulkPinnedUsedSelections].map(([slotIndex, items]) => [
+                slotIndex,
+                getItemIds(items, item => getItemId(item)),
+            ])),
+            excludedIds,
+            permanentlyConsumedIds,
+            allowProtectedItems: this.allowProtectedBulkItems,
+            getId: item => getItemId(item),
+            isProtected: item => isItemProtected(item),
+            recorder: this.activeBulkCalculationRecorder,
+        };
+    }
+
+    private buildBulkCandidateOrder(excludedIds: ReadonlySet<number>): IBulkCandidateOrderEntry[] {
+        if (!this.recipe) return [];
+        const eligibleIds = (items: readonly Item[]): number[] => items
+            .filter(item => {
+                const id = getItemId(item);
+                return id !== undefined
+                    && !excludedIds.has(id)
+                    && (this.allowProtectedBulkItems || !isItemProtected(item));
+            })
+            .map(item => getItemId(item)!);
+        const entries: IBulkCandidateOrderEntry[] = [];
+        if (this.recipe.baseComponent !== undefined) {
+            entries.push({
+                slotIndex: -1,
+                semantic: "base",
+                itemIds: eligibleIds(this.getFilteredSortedSectionItems(
+                    "bulk", -1, "base", this.findMatchingItems(this.recipe.baseComponent),
+                )),
+            });
+        }
+        for (let slotIndex = 0; slotIndex < this.recipe.components.length; slotIndex++) {
+            const component = this.recipe.components[slotIndex];
+            const semantics: Array<"consumed" | "used" | "tool"> = isSplitConsumption(component.requiredAmount, component.consumedAmount)
+                ? ["consumed", "used"]
+                : component.consumedAmount > 0 ? ["consumed"] : ["tool"];
+            for (const semantic of semantics) {
+                entries.push({
+                    slotIndex,
+                    semantic,
+                    itemIds: eligibleIds(this.getFilteredSortedSectionItems(
+                        "bulk", slotIndex, semantic, this.findMatchingItems(component.type),
+                    )),
+                });
+            }
+        }
+        return entries;
+    }
+
     private resolveBulkCraftSelection(
         itemType: ItemType,
         excludedIds: ReadonlySet<number>,
         permanentlyConsumedIds: ReadonlySet<number> = new Set<number>(),
-        candidateCache = this.createBulkCandidateCache(),
     ): IBulkCraftSelection | null {
         this.lastBulkResolutionMessage = undefined;
-        const recipe = itemDescriptions[itemType]?.recipe;
-        if (!recipe) return null;
-
-        const reservedIds = new Set<number>(permanentlyConsumedIds);
-        const newlyConsumedIds = new Set<number>();
-        const slotSelections = new Map<number, Item[]>();
-        const preReservedUsedSelections = new Map<number, Item[]>();
-        const preReservedToolSelections = new Map<number, Item[]>();
-        let base: Item | undefined;
-
-        const reserveItem = (item: Item, permanentlyConsumed: boolean): boolean => {
-            const itemId = getItemId(item);
-            if (itemId === undefined) return false;
-            if (reservedIds.has(itemId)) return false;
-
-            reservedIds.add(itemId);
-            if (permanentlyConsumed) newlyConsumedIds.add(itemId);
-            return true;
-        };
-
-        for (let i = 0; i < recipe.components.length; i++) {
-            const comp = recipe.components[i];
-            if (isSplitConsumption(comp.requiredAmount, comp.consumedAmount)) {
-                const usedCount = getUsedSelectionCount(comp.requiredAmount, comp.consumedAmount);
-                const pinnedUsed = this.bulkPinnedUsedSelections.get(i) ?? [];
-                if (pinnedUsed.length === 0) continue;
-
-                const pinnedUsedIds = pinnedUsed.map(item => getItemId(item)).filter((id): id is number => id !== undefined);
-                const candidates = this.getBulkCachedCandidates(candidateCache, comp.type, i, "used").filter(item => {
-                    const itemId = getItemId(item);
-                    return itemId !== undefined
-                        && !excludedIds.has(itemId)
-                        && !reservedIds.has(itemId)
-                        && (this.allowProtectedBulkItems || !isItemProtected(item));
-                });
-                const candidateMap = new Map<number, Item>();
-                for (const candidate of candidates) {
-                    const candidateId = getItemId(candidate);
-                    if (candidateId !== undefined && !candidateMap.has(candidateId)) candidateMap.set(candidateId, candidate);
-                }
-
-                const resolvedUsed: Item[] = [];
-                for (const itemId of pinnedUsedIds) {
-                    const candidate = candidateMap.get(itemId);
-                    if (!candidate) break;
-                    reservedIds.add(itemId);
-                    resolvedUsed.push(candidate);
-                    if (resolvedUsed.length >= usedCount) break;
-                }
-
-                if (resolvedUsed.length >= usedCount) {
-                    preReservedUsedSelections.set(i, resolvedUsed);
-                }
-                continue;
-            }
-
-            if (comp.consumedAmount > 0) continue;
-
-            const pinned = this.bulkPinnedToolSelections.get(i) ?? [];
-            if (pinned.length === 0) continue;
-
-            const pinnedIds = pinned.map(item => getItemId(item)).filter((id): id is number => id !== undefined);
-            const candidates = this.getBulkCachedCandidates(candidateCache, comp.type, i, "tool").filter(item => {
-                const itemId = getItemId(item);
-                return itemId !== undefined
-                    && !excludedIds.has(itemId)
-                    && !reservedIds.has(itemId)
-                    && (this.allowProtectedBulkItems || !isItemProtected(item));
-            });
-            const candidateMap = new Map<number, Item>();
-            for (const candidate of candidates) {
-                const candidateId = getItemId(candidate);
-                if (candidateId !== undefined && !candidateMap.has(candidateId)) candidateMap.set(candidateId, candidate);
-            }
-
-            const resolvedPinned: Item[] = [];
-            for (const itemId of pinnedIds) {
-                const candidate = candidateMap.get(itemId);
-                if (!candidate) break;
-                reservedIds.add(itemId);
-                resolvedPinned.push(candidate);
-                if (resolvedPinned.length >= comp.requiredAmount) break;
-            }
-
-            if (resolvedPinned.length >= comp.requiredAmount) {
-                preReservedToolSelections.set(i, resolvedPinned);
-            }
+        const input = this.createBulkPolicyInput(itemType, excludedIds, permanentlyConsumedIds);
+        if (!input) return null;
+        const result = this.bulkSelectionPolicy.resolveIteration(input);
+        if (!result.ok) {
+            this.setBulkResolutionFailure(result.failure);
+            return null;
         }
-
-        if (recipe.baseComponent !== undefined) {
-            const candidates = this.findBulkCandidates(recipe.baseComponent, excludedIds, reservedIds, -1, "base", candidateCache);
-            if (candidates.length === 0) return null;
-
-            base = candidates[0];
-            if (!reserveItem(base, true)) return null;
-        }
-
-        for (let i = 0; i < recipe.components.length; i++) {
-            const comp = recipe.components[i];
-            if (isSplitConsumption(comp.requiredAmount, comp.consumedAmount)) {
-                const usedCount = getUsedSelectionCount(comp.requiredAmount, comp.consumedAmount);
-                const consumedCount = getConsumedSelectionCount(comp.requiredAmount, comp.consumedAmount);
-                const resolvedUsed = preReservedUsedSelections.get(i) ?? [];
-                if (resolvedUsed.length < usedCount) {
-                    this.setBulkResolutionFailure({
-                        reason: "pinnedToolUnavailable",
-                        slotIndex: i,
-                        itemTypeOrGroup: comp.type as number,
-                        requestedItemIds: (this.bulkPinnedUsedSelections.get(i) ?? []).map(item => getItemId(item)).filter((id): id is number => id !== undefined),
-                        candidateItemIds: this.findMatchingItems(comp.type).map(item => getItemId(item)).filter((id): id is number => id !== undefined),
-                    });
-                    return null;
-                }
-
-                const consumedCandidates = this.findBulkCandidates(comp.type, excludedIds, reservedIds, i, "consumed", candidateCache);
-                if (consumedCandidates.length < consumedCount) return null;
-                const pickedConsumed = consumedCandidates.slice(0, consumedCount);
-                for (const item of pickedConsumed) {
-                    if (!reserveItem(item, true)) return null;
-                }
-
-                slotSelections.set(i, [...pickedConsumed, ...resolvedUsed]);
-                continue;
-            }
-
-            if (comp.consumedAmount <= 0) continue;
-            const candidates = this.findBulkCandidates(comp.type, excludedIds, reservedIds, i, "consumed", candidateCache);
-            if (candidates.length < comp.requiredAmount) return null;
-
-            const picked = candidates.slice(0, comp.requiredAmount);
-            if (picked.length < comp.requiredAmount) return null;
-            const partitioned = partitionSelectedItems(picked, comp.requiredAmount, comp.consumedAmount);
-            const consumedIds = new Set(partitioned.consumed.map(item => getItemId(item)).filter((id): id is number => id !== undefined));
-            for (const item of partitioned.required) {
-                const itemId = getItemId(item);
-                if (!reserveItem(item, itemId !== undefined && consumedIds.has(itemId))) return null;
-            }
-
-            slotSelections.set(i, partitioned.required);
-        }
-
-        const toolSlots = recipe.components
-            .map((comp, index) => comp.consumedAmount <= 0 ? index : -1)
-            .filter((index): index is number => index >= 0);
-
-        const pickToolItemsForSlot = (
-            slotIndex: number,
-            orderedCandidates: Item[],
-            startIndex: number,
-            requiredAmount: number,
-            picked: Item[],
-            nextToolSlotIndex: number,
-        ): boolean => {
-            this.activeBulkCalculationRecorder?.recordRecursionNode();
-            if (picked.length >= requiredAmount) {
-                slotSelections.set(slotIndex, [...picked]);
-                const resolved = resolveToolSlots(nextToolSlotIndex);
-                if (resolved) return true;
-                slotSelections.delete(slotIndex);
-                return false;
-            }
-
-            const remainingNeeded = requiredAmount - picked.length;
-            for (let i = startIndex; i <= orderedCandidates.length - remainingNeeded; i++) {
-                const candidate = orderedCandidates[i];
-                const candidateId = getItemId(candidate);
-                if (candidateId === undefined || reservedIds.has(candidateId)) continue;
-
-                reservedIds.add(candidateId);
-                picked.push(candidate);
-                if (pickToolItemsForSlot(slotIndex, orderedCandidates, i + 1, requiredAmount, picked, nextToolSlotIndex)) {
-                    return true;
-                }
-                picked.pop();
-                reservedIds.delete(candidateId);
-            }
-
-            return false;
-        };
-
-        const resolveToolSlots = (toolSlotPosition: number): boolean => {
-            this.activeBulkCalculationRecorder?.recordRecursionNode();
-            if (toolSlotPosition >= toolSlots.length) return true;
-
-            const slotIndex = toolSlots[toolSlotPosition];
-            const comp = recipe.components[slotIndex];
-            const preReserved = preReservedToolSelections.get(slotIndex);
-            if (preReserved) {
-                slotSelections.set(slotIndex, preReserved);
-                return resolveToolSlots(toolSlotPosition + 1);
-            }
-
-            const candidates = this.findBulkCandidates(comp.type, excludedIds, reservedIds, slotIndex, "tool", candidateCache);
-            if (candidates.length < comp.requiredAmount) return false;
-
-            const pinned = this.bulkPinnedToolSelections.get(slotIndex) ?? [];
-            if (pinned.length > 0) {
-                const pinnedIds = pinned.map(item => getItemId(item)).filter((id): id is number => id !== undefined);
-                const candidateMap = new Map<number, Item>();
-                for (const candidate of candidates) {
-                    const candidateId = getItemId(candidate);
-                    if (candidateId !== undefined && !candidateMap.has(candidateId)) {
-                        candidateMap.set(candidateId, candidate);
-                    }
-                }
-
-                const resolvedPinned: Item[] = [];
-                for (const itemId of pinnedIds) {
-                    const candidate = candidateMap.get(itemId);
-                    if (!candidate || reservedIds.has(itemId)) {
-                        this.setBulkResolutionFailure({
-                            reason: "pinnedToolUnavailable",
-                            slotIndex,
-                            itemTypeOrGroup: comp.type as number,
-                            requestedItemIds: pinnedIds,
-                            candidateItemIds: candidates.map(item => getItemId(item)).filter((id): id is number => id !== undefined),
-                        });
-                        return false;
-                    }
-
-                    reservedIds.add(itemId);
-                    resolvedPinned.push(candidate);
-                    if (resolvedPinned.length >= comp.requiredAmount) break;
-                }
-
-                if (resolvedPinned.length < comp.requiredAmount) {
-                    this.setBulkResolutionFailure({
-                        reason: "pinnedToolUnavailable",
-                        slotIndex,
-                        itemTypeOrGroup: comp.type as number,
-                        requestedItemIds: pinnedIds,
-                        candidateItemIds: candidates.map(item => getItemId(item)).filter((id): id is number => id !== undefined),
-                    });
-                    return false;
-                }
-
-                slotSelections.set(slotIndex, resolvedPinned);
-                return resolveToolSlots(toolSlotPosition + 1);
-            }
-
-            const orderedCandidates = this.getBulkToolCandidateOrder(slotIndex, candidates);
-            return pickToolItemsForSlot(slotIndex, orderedCandidates, 0, comp.requiredAmount, [], toolSlotPosition + 1);
-        };
-
-        if (!resolveToolSlots(0)) return null;
-
-        const required: Item[] = [];
-        const consumed: Item[] = [];
-        for (let i = 0; i < recipe.components.length; i++) {
-            const comp = recipe.components[i];
-            const picked = slotSelections.get(i) ?? [];
-            const partitioned = partitionSelectedItems(picked, comp.requiredAmount, comp.consumedAmount);
-            consumed.push(...partitioned.consumed);
-            required.push(...partitioned.required);
-        }
-
-        return {
-            required,
-            consumed,
-            base,
-            permanentlyConsumedIds: newlyConsumedIds,
-            slotSelections,
-        };
-    }
-
-    private getBulkToolCandidateOrder(slotIndex: number, candidates: Item[]): Item[] {
-        const pinned = this.bulkPinnedToolSelections.get(slotIndex) ?? [];
-        const ordered: Item[] = [];
-        const seenIds = new Set<number>();
-        const candidateIds = new Set(candidates.map(item => getItemId(item)).filter((id): id is number => id !== undefined));
-
-        for (const item of pinned) {
-            const itemId = getItemId(item);
-            if (itemId !== undefined && candidateIds.has(itemId) && !seenIds.has(itemId)) {
-                ordered.push(item);
-                seenIds.add(itemId);
-            }
-        }
-
-        for (const item of candidates) {
-            const itemId = getItemId(item);
-            if (itemId === undefined) continue;
-            if (seenIds.has(itemId)) continue;
-            ordered.push(item);
-            seenIds.add(itemId);
-        }
-
-        return ordered;
-    }
-
-    private findBulkCandidates(
-        type: ItemType | ItemTypeGroup,
-        excludedIds: ReadonlySet<number>,
-        reservedIds: ReadonlySet<number>,
-        slotIndex: number,
-        semantic: SectionSemantic,
-        candidateCache = this.createBulkCandidateCache(),
-    ): Item[] {
-        return this.getBulkCachedCandidates(candidateCache, type, slotIndex, semantic).filter(item => {
-            const itemId = getItemId(item);
-            return itemId !== undefined
-                && !excludedIds.has(itemId)
-                && !reservedIds.has(itemId)
-                && (this.allowProtectedBulkItems || !isItemProtected(item));
-        });
-    }
-
-    private createBulkCandidateCache(): BulkCandidateCache {
-        return new Map<string, Item[]>();
-    }
-
-    private getBulkCachedCandidates(
-        cache: BulkCandidateCache,
-        type: ItemType | ItemTypeGroup,
-        slotIndex: number,
-        semantic: SectionSemantic,
-    ): Item[] {
-        const key = `${slotIndex}:${semantic}:${type}`;
-        const cached = cache.get(key);
-        if (cached) {
-            this.activeBulkCalculationRecorder?.recordCandidateLookup(cached.length, true);
-            return cached;
-        }
-
-        const candidates = this.getFilteredSortedSectionItems("bulk", slotIndex, semantic, this.findMatchingItems(type));
-        cache.set(key, candidates);
-        this.activeBulkCalculationRecorder?.recordCandidateLookup(candidates.length, false);
-        return candidates;
+        return result.value;
     }
 
     private bcGetOrCreateTooltip(): HTMLDivElement {
@@ -5656,52 +5245,14 @@ export default class BetterCraftingPanel extends Component {
         return `${view}:${activeItemType}:${slotIndex}:${semantic}`;
     }
 
-    private getExplicitSelectionKey(view: SectionView, slotIndex: number, semantic: SectionSemantic): string {
-        return this.getSectionStateKey(view, slotIndex, semantic);
-    }
-
     private setExplicitSelection(view: SectionView, slotIndex: number, semantic: SectionSemantic, role: SelectionReservationRole, items: readonly Item[]): void {
-        const itemIds = items.map(item => getItemId(item)).filter((id): id is number => id !== undefined);
-        const key = this.getExplicitSelectionKey(view, slotIndex, semantic);
-        if (itemIds.length === 0) {
-            this.explicitSelections.delete(key);
-            return;
+        const itemIds = getItemIds(items, item => getItemId(item));
+        if (view === "normal") this.selectionController.setNormalSelection(slotIndex, semantic, itemIds);
+        else if (view === "bulk" && (semantic === "used" || semantic === "tool")) {
+            this.selectionController.setBulkPinnedSelection(slotIndex, semantic, itemIds);
+        } else if (view === "dismantle" && semantic === "tool") {
+            this.selectionController.setDismantleRequiredSelection(itemIds[0]);
         }
-
-        this.explicitSelections.set(key, {
-            itemIds,
-            role,
-            sequence: ++this.explicitSelectionSequence,
-        });
-    }
-
-    private pruneExplicitSelection(view: SectionView, slotIndex: number, semantic: SectionSemantic, selectedItems: readonly Item[]): void {
-        const key = this.getExplicitSelectionKey(view, slotIndex, semantic);
-        const explicit = this.explicitSelections.get(key);
-        if (!explicit) return;
-
-        const selectedIds = new Set(selectedItems.map(item => getItemId(item)).filter((id): id is number => id !== undefined));
-        const itemIds = explicit.itemIds.filter(itemId => selectedIds.has(itemId));
-        if (itemIds.length === 0) {
-            this.explicitSelections.delete(key);
-            return;
-        }
-
-        explicit.itemIds = itemIds;
-    }
-
-    private collectExplicitReservations(entries: Array<[string, IExplicitSelection]>): Map<number, SelectionReservationRole> {
-        const reservations = new Map<number, SelectionReservationRole>();
-        const ordered = [...entries].sort((a, b) => b[1].sequence - a[1].sequence);
-        for (const [, explicit] of ordered) {
-            for (const itemId of explicit.itemIds) {
-                if (!reservations.has(itemId)) {
-                    reservations.set(itemId, explicit.role);
-                }
-            }
-        }
-
-        return reservations;
     }
 
     private getDefaultSectionSortDirection(sort: ContainerSort): SortDirection {
@@ -5711,41 +5262,25 @@ export default class BetterCraftingPanel extends Component {
     }
 
     private getSectionFilterState(view: SectionView, slotIndex: number, semantic: SectionSemantic): ISectionFilterState {
-        const key = this.getSectionStateKey(view, slotIndex, semantic);
-        let state = this.sectionFilterStates.get(key);
-        if (!state) {
-            state = {
-                filterText: "",
-                sort: ContainerSort.BestForCrafting,
-                sortDirection: this.getDefaultSectionSortDirection(ContainerSort.BestForCrafting),
-                debounceTimer: null,
-            };
-            this.sectionFilterStates.set(key, state);
-        }
-
-        return state;
+        const state = this.selectionSnapshot.sections.find(section => section.view === view
+            && section.itemType === (view === "dismantle" ? this.dismantleSelectedItemType ?? 0 : this.itemType ?? 0)
+            && section.slotIndex === slotIndex
+            && section.semantic === semantic);
+        return {
+            filterText: state?.filterText ?? "",
+            sort: (state?.sort ?? ContainerSort.BestForCrafting) as ContainerSort,
+            sortDirection: (state?.sortDirection ?? this.getDefaultSectionSortDirection(ContainerSort.BestForCrafting)) as SortDirection,
+            debounceTimer: this.sectionFilterDebounceTimers.get(this.getSectionStateKey(view, slotIndex, semantic)) ?? null,
+        };
     }
 
     private shouldReselectSection(view: SectionView, slotIndex: number, semantic: SectionSemantic): boolean {
-        return this.pendingSectionReselectKeys.has(this.getSectionStateKey(view, slotIndex, semantic));
+        return this.selectionSnapshot.sections.some(section => section.view === view && section.slotIndex === slotIndex
+            && section.semantic === semantic && section.pendingFilterReselect);
     }
 
     private clearSectionReselect(view: SectionView, slotIndex: number, semantic: SectionSemantic): void {
-        this.pendingSectionReselectKeys.delete(this.getSectionStateKey(view, slotIndex, semantic));
-    }
-
-    private shouldReselectSectionForSort(view: SectionView, slotIndex: number, semantic: SectionSemantic): boolean {
-        return this.pendingSortReselectKeys.has(this.getSectionStateKey(view, slotIndex, semantic));
-    }
-
-    private clearSectionSortReselect(view: SectionView, slotIndex: number, semantic: SectionSemantic): void {
-        this.pendingSortReselectKeys.delete(this.getSectionStateKey(view, slotIndex, semantic));
-    }
-
-    private shouldSortReselectSection(view: SectionView, slotIndex: number, semantic: SectionSemantic): boolean {
-        return view === "normal"
-            || (view === "bulk" && slotIndex >= 0 && (semantic === "used" || semantic === "tool"))
-            || (view === "dismantle" && slotIndex === -2 && semantic === "tool");
+        // SelectionSession consumes this marker during refresh.
     }
 
     private getItemDisplayName(item: Item): string {
@@ -5808,13 +5343,14 @@ export default class BetterCraftingPanel extends Component {
         filter.value = state.filterText;
         bindTextInputIsolation(filter);
         filter.addEventListener("input", () => {
-            state.filterText = filter.value;
-            if (state.debounceTimer !== null) clearTimeout(state.debounceTimer);
-            state.debounceTimer = setTimeout(() => {
-                state.debounceTimer = null;
-                this.pendingSectionReselectKeys.add(key);
+            const pendingTimer = this.sectionFilterDebounceTimers.get(key);
+            if (pendingTimer !== undefined) clearTimeout(pendingTimer);
+            const timer = setTimeout(() => {
+                this.sectionFilterDebounceTimers.delete(key);
+                this.selectionController.setFilter(view, slotIndex, semantic, filter.value);
                 rebuild();
             }, 180);
+            this.sectionFilterDebounceTimers.set(key, timer);
         });
         controls.appendChild(filter);
 
@@ -5829,11 +5365,7 @@ export default class BetterCraftingPanel extends Component {
         }
         sort.addEventListener("change", () => {
             const selectedSort = Number(sort.value) as ContainerSort;
-            state.sort = selectedSort;
-            state.sortDirection = this.getDefaultSectionSortDirection(selectedSort);
-            if (this.shouldSortReselectSection(view, slotIndex, semantic)) {
-                this.pendingSortReselectKeys.add(key);
-            }
+            this.selectionController.setSort(view, slotIndex, semantic, selectedSort, this.getDefaultSectionSortDirection(selectedSort));
             rebuild();
         });
         controls.appendChild(sort);
@@ -5845,9 +5377,10 @@ export default class BetterCraftingPanel extends Component {
         direction.setAttribute("aria-label", "Sort direction");
         direction.textContent = "↕";
         direction.addEventListener("click", () => {
-            state.sortDirection = state.sortDirection === SortDirection.Descending
+            const sortDirection = state.sortDirection === SortDirection.Descending
                 ? SortDirection.Ascending
                 : SortDirection.Descending;
+            this.selectionController.setSortDirection(view, slotIndex, semantic, sortDirection);
             rebuild();
         });
         controls.appendChild(direction);
@@ -5927,15 +5460,12 @@ export default class BetterCraftingPanel extends Component {
         const resolvedSelection = this.resolveCurrentCraftSelection();
         if (!resolvedSelection) return;
 
-        const staminaCost = getCraftStaminaCost(this.recipe.level);
         const currentStamina = this.getCurrentStamina();
-        if (this.safeCraftingEnabled && currentStamina < staminaCost) {
-            this.showValidationError(`Need ${staminaCost} stamina to craft (have ${currentStamina})`);
+        const staminaValidation = getCraftStaminaValidationMessage(this.recipe.level, currentStamina, this.safeCraftingEnabled);
+        if (staminaValidation) {
+            this.showValidationError(staminaValidation);
             return;
         }
-
-        this._pendingSelectionIds = this.collectCurrentNormalSelectionIds();
-        this._pendingSplitSelectionIds = this.collectCurrentSplitSelectionIds();
 
         this.crafting = true;
         try {

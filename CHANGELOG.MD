@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-09-07 - 1.9.0
+
+### Changed
+
+- Moved multiplayer approval, execution, cancellation, expiry, bypass scope, and terminal cleanup behind dedicated client and server lifecycle interfaces.
+- Unified UI preview and server-authoritative bulk planning under one selection policy, including candidate order, reservations, exclusions, protected items, pinned selections, split consumption, durability limits, and full-iteration planning.
+- Moved normal, bulk, and dismantle selection transitions into a DOM-free session while keeping `BetterCraftingPanel` as the rendering facade.
+- Scoped session sections by structured recipe and view identity and consolidated shared selection repair behavior.
+- Reduced `betterCrafting.ts` to Wayward registration, adapter construction, and module wiring through the composition root.
+- Moved normal, bulk, dismantle, and vanilla-bypass server authority planning into a dedicated request planner.
+- Changed the multiplayer wire protocol to 1.9.0 so clients can transmit the ordered candidate data needed to preserve filter and sort behavior during server-authoritative bulk planning.
+- Replaced overlapping source-pattern regression checks with executable lifecycle, policy, session, panel runtime, input, planner, and composition tests.
+
+### Release
+
+- Updated mod and release workflow metadata to 1.9.0 while retaining Wayward 2.15.5-beta support.
+- Verified 87 automated tests and a 28-file staged runtime package. Manual Wayward scenarios remain unverified and block publication until recorded as passed.
+
 ## 2026-10-06 - 1.8.1
 
 ### Fixed
