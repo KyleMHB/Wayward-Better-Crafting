@@ -45,7 +45,21 @@ export default class BetterCraftingDialogShell extends Dialog {
 
         // Dialog.onAppend overwrites the header text with getName() on first append, after the open
         // initializer has already chosen the title, so the title is re-applied once loading finishes.
-        this.event.subscribe("load", () => this.applyTitle());
+        this.event.subscribe("load", () => {
+            this.resetIfOffScreen();
+            this.applyTitle();
+        });
+    }
+
+    /**
+     * The game restores saved edges by dialog id, and mod dialog ids are reallocated on load, so a save can
+     * hand this dialog another mod's stale position. A layout pass while the window is minimised also
+     * pushes edges past the screen. Either leaves the window off screen with only its footer visible.
+     */
+    private resetIfOffScreen(): void {
+        if (Object.values(this.edges).some(edge => edge < 0 || edge > 100)) {
+            this.resetSizeAndPosition();
+        }
     }
 
     public override getName(): undefined {

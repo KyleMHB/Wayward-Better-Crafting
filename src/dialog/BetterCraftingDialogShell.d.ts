@@ -9,6 +9,7 @@ export default class BetterCraftingDialogShell extends Dialog {
     private title;
     private onSelectTab?;
     constructor(id: DialogId);
+    private resetIfOffScreen;
     getName(): undefined;
     setTabHandler(handler: ((tab: SelectionTab) => void) | undefined): void;
     getViewPanel(view: SelectionView): Component;
