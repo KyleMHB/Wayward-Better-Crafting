@@ -2,7 +2,7 @@
 	"name": "Better Crafting",
 	"description": "Choose exact items for crafting, bulk crafting, and dismantling",
 	"version": "1.9.0",
-	"author": "Kyle MHB",
+	"author": "kylosu",
 	"waywardVersion": "2.15.5-beta",
 	"unloadable": true,
 	"file": "betterCrafting.js",
