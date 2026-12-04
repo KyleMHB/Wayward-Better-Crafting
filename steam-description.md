@@ -44,7 +44,7 @@ Copyright (C) 2026 Kyle MHB. Licensed under the GNU General Public License versi
 
 [url=https://discord.gg/jSdyTbSYWQ][img]https://img.shields.io/badge/Join_the_Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white[/img][/url]
 [url=https://ko-fi.com/I7L525WMJ6][img]https://img.shields.io/badge/Support_me_on_Ko--fi-72a4f2?style=for-the-badge&logo=kofi&logoColor=white[/img][/url]
-[url=https://github.com/KyleMHB/Wayward-Better-Crafting][img]https://img.shields.io/badge/GitHub-Repository-181717?style=for-the-badge&logo=github&logoColor=white[/img][/url]
+[url=https://github.com/kylosu/Wayward-Better-Crafting][img]https://img.shields.io/badge/GitHub-Repository-181717?style=for-the-badge&logo=github&logoColor=white[/img][/url]
 
 [list]
 [*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3701391059]Better Crafting on Steam Workshop[/url]
