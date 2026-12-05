@@ -648,6 +648,11 @@ export default class BetterCraftingPanel extends Component {
                     overflow: hidden;
                 }
 
+                .better-crafting-dialog .bc-mode-switches {
+                    display: flex;
+                    flex-shrink: 0;
+                }
+
                 /* ── Bulk item row: excluded state ────────────────────────────── */
                 .bc-bulk-row-excluded {
                     opacity: 0.38 !important;

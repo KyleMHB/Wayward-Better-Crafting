@@ -1,5 +1,6 @@
 import Button from "@wayward/game/ui/component/Button";
-import type Component from "@wayward/game/ui/component/Component";
+import Component from "@wayward/game/ui/component/Component";
+import { AppendStrategy } from "@wayward/game/ui/component/IComponent";
 import TranslationImpl from "@wayward/game/language/impl/TranslationImpl";
 import Dialog from "@wayward/game/ui/screen/screens/game/component/Dialog";
 import type { DialogId, IDialogDescription } from "@wayward/game/ui/screen/screens/game/Dialogs";
@@ -41,7 +42,12 @@ export default class BetterCraftingDialogShell extends Dialog {
         this.bulkSwitch.classes.add("bc-mode-switch");
         this.bulkSwitch.setText(TranslationImpl.generator("Bulk Crafting"));
         this.bulkSwitch.event.subscribe("activate", () => this.onSelectTab?.("bulk"));
-        this.header.iconsLeft.append(this.normalSwitch, this.bulkSwitch);
+        // The switch sits after the vanilla icon group rather than inside it: the hidden Back button there
+        // collapses with a negative margin, which would pull anything that follows it past the left edge.
+        new Component()
+            .classes.add("bc-mode-switches")
+            .append(this.normalSwitch, this.bulkSwitch)
+            .appendTo(this.header, AppendStrategy.after(this.header.iconsLeft));
 
         // Dialog.onAppend overwrites the header text with getName() on first append, after the open
         // initializer has already chosen the title, so the title is re-applied once loading finishes.

@@ -1,4 +1,4 @@
-import type Component from "@wayward/game/ui/component/Component";
+import Component from "@wayward/game/ui/component/Component";
 import Dialog from "@wayward/game/ui/screen/screens/game/component/Dialog";
 import type { DialogId, IDialogDescription } from "@wayward/game/ui/screen/screens/game/Dialogs";
 import type { SelectionTab, SelectionView } from "./SelectionSession";
