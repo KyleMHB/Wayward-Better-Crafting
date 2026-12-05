@@ -24,7 +24,7 @@ Version 1.8.0 targets Wayward 2.15.5-beta only. Multiplayer requires Better Craf
 
 ### GitHub release
 
-1. Download the versioned ZIP from the [GitHub releases page](https://github.com/KyleMHB/Wayward-Better-Crafting/releases).
+1. Download the versioned ZIP from the [GitHub releases page](https://github.com/kylosu/Wayward-Better-Crafting/releases).
 2. Extract it to `Wayward/mods/Better Crafting`.
 3. Confirm the folder contains `mod.json`, `betterCrafting.js`, `mod.png`, and the packaged runtime modules.
 4. Enable the mod in Wayward.
@@ -81,7 +81,7 @@ Issues, fixes, tests, and feature proposals are welcome. Keep changes focused, p
 ## Links
 
 - [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3701391059)
-- [GitHub repository](https://github.com/KyleMHB/Wayward-Better-Crafting)
+- [GitHub repository](https://github.com/kylosu/Wayward-Better-Crafting)
 - [Useful Chests](https://steamcommunity.com/sharedfiles/filedetails/?id=3155748803)
 - [Useful Backpacks and Wheelbarrows](https://steamcommunity.com/sharedfiles/filedetails/?id=3155572127)
 - [Support Kyle on Ko-fi](https://ko-fi.com/I7L525WMJ6)
