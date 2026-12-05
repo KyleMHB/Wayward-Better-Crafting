@@ -14,6 +14,18 @@ git diff --exit-code
 
 The commands automatically acquire WaywardGame/types commit `257c6ea6cb41ace337394b58026b4a624e785a11` and verify version 2.15.5-beta.
 
+### Local CI replay
+
+`npm run ci:local` replays the `run:` steps of `.github/workflows/validate.yml` before you push.
+
+- It clones the committed `HEAD` into a temporary folder, so uncommitted and untracked files are not included.
+- Steps run with `CI=true` in the workflow's default shell for this OS. Pass `--shell bash` to run them in bash, as the ubuntu-latest job does.
+- `uses:` steps are skipped. If the local Node major differs from the workflow's `node-version`, the run is labelled as a mismatch. Pass `--node <path to node.exe or its folder>` to run the steps with a matching Node.
+- Pass `--keep` to leave the clone in place for inspection.
+- It stops at the first failing step and exits with code 1, like a CI job.
+
+Local CI replay on 2026-11-13, Windows, PowerShell 5.1, Node 24.20.0 (the workflow uses Node 22): all 7 run steps passed on `830d259`. A throwaway commit with a failing test stopped at Verify and exited 1.
+
 Local automated result on 2026-09-07: Passed. Version synchronization completed at 1.9.0, TypeScript typecheck completed without errors, all 87 tests passed, the forced build completed, and the staged package matched its 28-file runtime allowlist for Better Crafting 1.9.0 and Wayward 2.15.5-beta. A second forced build produced no unstaged generated-artifact diff, and the staged patch passed Git's whitespace check.
 
 Automated coverage must confirm:

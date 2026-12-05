@@ -9,6 +9,7 @@
     "verify": "npm run sync:version && npm run typecheck && npm run test",
     "package:stage": "npm run setup:types && node ./scripts/stage-runtime-package.mjs",
     "package:test": "node ./scripts/verify-staged-package.mjs",
+    "ci:local": "node ./scripts/ci-local.mjs",
     "deploy": "npm run build && node ./scripts/deploy-mod.mjs"
   },
   "devDependencies": {

@@ -71,6 +71,7 @@ Useful commands:
 - `npm run build` rebuilds committed JavaScript and declarations.
 - `node ./scripts/stage-runtime-package.mjs` prepares the runtime-only package.
 - `npm run deploy` deploys to a configured local Wayward install.
+- `npm run ci:local` runs the Validate workflow's steps on a clean clone of the last commit.
 
 See [TESTING.md](TESTING.md) for the release acceptance matrix.
 
